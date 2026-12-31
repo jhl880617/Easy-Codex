@@ -29,6 +29,8 @@ struct MockUpstreamState {
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
     fail_native_luna: bool,
     return_429_on_luna: bool,
+    return_empty_200_on_native_luna: bool,
+    return_oversized_on_native_luna: bool,
 }
 
 async fn start_mock_upstream(mock_state: MockUpstreamState) -> String {
@@ -68,6 +70,13 @@ async fn mock_http_unary_compact(
         return (
             StatusCode::BAD_REQUEST,
             axum::Json(json!({"error": {"message": "unary compact unsupported for luna"}})),
+        )
+            .into_response();
+    }
+    if model == "gpt-6-luna" && state.return_empty_200_on_native_luna {
+        return (
+            StatusCode::OK,
+            axum::Json(json!({"id": "resp_empty", "output": []})),
         )
             .into_response();
     }
@@ -119,6 +128,31 @@ async fn mock_http_responses(
         return (
             StatusCode::BAD_REQUEST,
             axum::Json(json!({"error": {"message": "native compaction not supported for model"}})),
+        )
+            .into_response();
+    }
+
+    if has_trigger && model == "gpt-6-luna" && state.return_empty_200_on_native_luna {
+        let incomplete_sse = format!(
+            "event: response.created\ndata: {}\n\n\
+             event: response.incomplete\ndata: {}\n\n",
+            json!({"type": "response.created", "response": {"id": "resp_inc", "status": "in_progress"}}),
+            json!({"type": "response.incomplete", "response": {"id": "resp_inc", "status": "incomplete"}}),
+        );
+        return (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            incomplete_sse,
+        )
+            .into_response();
+    }
+
+    if has_trigger && model == "gpt-6-luna" && state.return_oversized_on_native_luna {
+        let huge = "x".repeat(17 * 1024 * 1024);
+        return (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            huge,
         )
             .into_response();
     }
@@ -791,4 +825,313 @@ async fn test_oauth_code_exchange_end_to_end() {
     assert_eq!(input.chatgpt_account_id.as_deref(), Some("acct_oauth_b"));
     assert_eq!(input.refresh_token.as_deref(), Some("rt_new_b"));
     assert_eq!(input.expires_at, Some(1999999999));
+}
+
+#[tokio::test]
+async fn test_ws_delta_compaction_without_cache_never_spends_main_model() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    // 1. Default fallback = plaintext: after restart (empty history cache), WS delta compaction
+    // must NEVER silently forward to the original main model on WS.
+    let mock_pt = MockUpstreamState::default();
+    let upstream = start_mock_upstream(mock_pt.clone()).await;
+    let mut cfg = AppConfig::default();
+    cfg.compact.fallback = CompactFallback::Plaintext;
+    let (proxy_base, _state) = start_proxy(cfg, upstream).await;
+
+    let ws_url = format!(
+        "{}/backend-api/codex/responses",
+        proxy_base.replace("http://", "ws://")
+    );
+    let mut req = ws_url.into_client_request().unwrap();
+    req.headers_mut()
+        .insert("session_id", "sess_ws_restarted".parse().unwrap());
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let delta_compact = json!({
+        "type": "response.create",
+        "model": "gpt-6.3-astra",
+        "previous_response_id": "resp_before_restart",
+        "input": [{"type": "compaction_trigger"}]
+    });
+    ws.send(TungMsg::Text(delta_compact.to_string().into()))
+        .await
+        .unwrap();
+
+    let reply = ws.next().await.unwrap().unwrap().into_text().unwrap();
+    let reply_val: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply_val["type"], "error");
+    assert!(
+        reply_val["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("main-model")
+    );
+    assert!(
+        mock_pt.requests.lock().unwrap().is_empty(),
+        "upstream main model must receive ZERO requests when fallback=plaintext and history cache is empty"
+    );
+
+    // 2. Explicit fallback = original_model: forwards untouched on WS as configured.
+    let mock_orig = MockUpstreamState::default();
+    let upstream2 = start_mock_upstream(mock_orig.clone()).await;
+    let mut cfg2 = AppConfig::default();
+    cfg2.compact.fallback = CompactFallback::OriginalModel;
+    let (proxy_base2, _state2) = start_proxy(cfg2, upstream2).await;
+
+    let ws_url2 = format!(
+        "{}/backend-api/codex/responses",
+        proxy_base2.replace("http://", "ws://")
+    );
+    let mut req2 = ws_url2.into_client_request().unwrap();
+    req2.headers_mut()
+        .insert("session_id", "sess_ws_restarted_orig".parse().unwrap());
+    let (mut ws2, _) = tokio_tungstenite::connect_async(req2).await.unwrap();
+    ws2.send(TungMsg::Text(delta_compact.to_string().into()))
+        .await
+        .unwrap();
+    let reply2 = ws2.next().await.unwrap().unwrap().into_text().unwrap();
+    let reply_val2: Value = serde_json::from_str(&reply2).unwrap();
+    assert_eq!(reply_val2["type"], "response.completed");
+    assert_eq!(mock_orig.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_cross_process_concurrent_oauth_refresh_hits_upstream_only_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use easy_codex::pool::oauth::OAuthRefresher;
+    use easy_codex::pool::store::AccountStore;
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = hits.clone();
+
+    let payload = json!({
+        "exp": chrono::Utc::now().timestamp() + 7200,
+        "email": "race@example.com",
+        "https://api.openai.com/auth": {
+            "chatgpt_account_id": "acct_race"
+        }
+    });
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(payload.to_string().as_bytes());
+    let fresh_jwt = format!("eyJhbGciOiJub25lIn0.{b64}.sig");
+    let jwt_for_route = fresh_jwt.clone();
+
+    let app = Router::new().route(
+        "/oauth/token",
+        post(move || {
+            let hits = hits_clone.clone();
+            let jwt = jwt_for_route.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                axum::Json(json!({
+                    "access_token": jwt,
+                    "refresh_token": "rt_rotated_once",
+                    "id_token": jwt,
+                    "expires_in": 7200
+                }))
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "easy-codex-xproc-refresh-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut cfg = AppConfig::default().pool;
+    cfg.data_dir = tmp_dir.clone();
+    cfg.oauth_token_endpoint = format!("http://{addr}/oauth/token");
+
+    // Two completely separate AccountStore + OAuthRefresher instances simulating `serve` and `quota`.
+    let store1 = AccountStore::open(&tmp_dir).unwrap();
+    let acc = store1
+        .upsert_account(NewAccountInput {
+            label: "shared".into(),
+            email: Some("race@example.com".into()),
+            chatgpt_account_id: Some("acct_race".into()),
+            access_token: "old_expired_tok".into(),
+            refresh_token: Some("rt_initial".into()),
+            id_token: None,
+            expires_at: Some(chrono::Utc::now().timestamp() - 60),
+        })
+        .unwrap();
+    let store2 = AccountStore::open(&tmp_dir).unwrap();
+    let refresher1 = OAuthRefresher::new();
+    let refresher2 = OAuthRefresher::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let (r1, r2) = tokio::join!(
+        refresher1.ensure_fresh(&store1, &cfg, &client, &acc.id),
+        refresher2.ensure_fresh(&store2, &cfg, &client, &acc.id),
+    );
+    let a1 = r1.unwrap();
+    let a2 = r2.unwrap();
+    assert_eq!(a1.access_token, fresh_jwt);
+    assert_eq!(a2.access_token, fresh_jwt);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "concurrent refresh across separate instances must only call /oauth/token once"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn test_http_200_empty_or_incomplete_compaction_triggers_plaintext_fallback() {
+    let mut mock = MockUpstreamState::default();
+    mock.return_empty_200_on_native_luna = true;
+    let upstream = start_mock_upstream(mock.clone()).await;
+
+    let mut cfg = AppConfig::default();
+    cfg.compact.fallback = CompactFallback::Plaintext;
+    let (proxy_base, state) = start_proxy(cfg, upstream).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. SSE /responses native compaction returns HTTP 200 with response.incomplete -> falls back to plaintext!
+    let sse_resp = client
+        .post(format!("{proxy_base}/backend-api/codex/responses"))
+        .header("session_id", "sess_200_incomplete")
+        .json(&json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+                {"type": "compaction_trigger"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let sse_body = sse_resp.text().await.unwrap();
+    assert!(
+        sse_body.contains(SUMMARY_MARK),
+        "incomplete 200 SSE should fall back to plaintext summary: {sse_body}"
+    );
+
+    // 2. Unary /responses/compact returns HTTP 200 with empty output -> falls back to plaintext!
+    let unary_resp = client
+        .post(format!("{proxy_base}/backend-api/codex/responses/compact"))
+        .header("session_id", "sess_200_unary_empty")
+        .json(&json!({
+            "model": "gpt-6.3-astra",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "context"}]}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unary_resp.status(), StatusCode::OK);
+    let unary_json: Value = unary_resp.json().await.unwrap();
+    let enc = unary_json["output"][0]["encrypted_content"].as_str().unwrap();
+    assert!(enc.starts_with(SUMMARY_MARK));
+    assert_eq!(
+        state
+            .metrics
+            .compact_plaintext_ok
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
+    assert_eq!(
+        state
+            .metrics
+            .compact_native_ok
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+}
+
+#[tokio::test]
+async fn test_ws_connect_timeout_fails_fast_on_stalled_upstream() {
+    // Bind a TCP listener that accepts connections but never responds to HTTP upgrade.
+    let blackhole = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bh_addr = blackhole.local_addr().unwrap();
+    let _accept_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = blackhole.accept().await {
+            held.push(stream);
+        }
+    });
+
+    let mut cfg = AppConfig::default();
+    cfg.server.connect_timeout_secs = 1;
+    let (proxy_base, _state) = start_proxy(cfg, format!("http://{bh_addr}/backend-api/codex")).await;
+
+    let ws_url = format!(
+        "{}/backend-api/codex/responses",
+        proxy_base.replace("http://", "ws://")
+    );
+    let started = std::time::Instant::now();
+    let res = tokio_tungstenite::connect_async(&ws_url).await;
+    let elapsed = started.elapsed();
+
+    assert!(res.is_err(), "stalled WS upstream must fail with error");
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "WS handshake timeout should fail fast (took {:?})",
+        elapsed
+    );
+}
+
+#[tokio::test]
+async fn test_healthz_redacts_proxy_credentials() {
+    let mock = MockUpstreamState::default();
+    let upstream = start_mock_upstream(mock).await;
+    let mut cfg = AppConfig::default();
+    cfg.server.upstream_proxy = "http://myuser:supersecret99@127.0.0.1:7890".to_string();
+    let (proxy_base, _state) = start_proxy(cfg, upstream).await;
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let resp = client
+        .get(format!("{proxy_base}/healthz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.text().await.unwrap();
+    assert!(!body.contains("myuser"), "healthz leaked proxy username");
+    assert!(!body.contains("supersecret99"), "healthz leaked proxy password");
+    assert!(body.contains("http://***@127.0.0.1:7890"));
+}
+
+#[tokio::test]
+async fn test_oversized_compaction_response_aborts_and_falls_back() {
+    let mut mock = MockUpstreamState::default();
+    mock.return_oversized_on_native_luna = true;
+    let upstream = start_mock_upstream(mock).await;
+
+    let mut cfg = AppConfig::default();
+    cfg.compact.fallback = CompactFallback::Error;
+    let (proxy_base, _state) = start_proxy(cfg, upstream).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let resp = client
+        .post(format!("{proxy_base}/backend-api/codex/responses"))
+        .header("session_id", "sess_oversized")
+        .json(&json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+                {"type": "compaction_trigger"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("too large") || body.contains("exceeded max buffer limit"),
+        "expected response size limit error, got: {body}"
+    );
 }

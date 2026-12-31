@@ -10,7 +10,7 @@ use reqwest::Client;
 
 use crate::config::{PoolConfig, PoolMode};
 use crate::pool::oauth::OAuthRefresher;
-use crate::pool::store::{AccountStatus, AccountStore, StoredAccount};
+use crate::pool::store::{AccountMeta, AccountStatus, AccountStore};
 use crate::safety::PoolCredentialInjection;
 
 /// Virtual account ID representing the local Codex CLI client's own `Authorization` header
@@ -100,7 +100,7 @@ impl AccountPool {
         has_native_checkpoint: bool,
         client_has_auth: bool,
     ) -> Result<Option<SelectedAccount>> {
-        let accounts = self.store.list_accounts()?;
+        let accounts = self.store.list_account_metas()?;
         if accounts.is_empty() {
             return match self.cfg.mode {
                 PoolMode::PassthroughIfEmpty => Ok(None),
@@ -109,7 +109,7 @@ impl AccountPool {
         }
 
         let now_ts = Utc::now().timestamp();
-        let mut eligible_managed: Vec<StoredAccount> = Vec::new();
+        let mut eligible_managed: Vec<AccountMeta> = Vec::new();
         for acc in &accounts {
             match acc.status {
                 AccountStatus::Active => eligible_managed.push(acc.clone()),
@@ -285,7 +285,7 @@ impl AccountPool {
 
     fn pick_lru_candidate(
         &self,
-        eligible_managed: &[StoredAccount],
+        eligible_managed: &[AccountMeta],
         local_eligible: bool,
     ) -> Result<String> {
         let mut best: Option<(i64, String)> = None;
@@ -315,7 +315,7 @@ impl AccountPool {
         let now_ts = Utc::now().timestamp();
         let min_ts = now_ts - ttl;
         let mut map = self.sticky.lock().ok()?;
-        map.retain(|_, v| v.last_seen_ts >= min_ts);
+        map.retain(|_, v| v.wrote_native_checkpoint || v.last_seen_ts >= min_ts);
         if let Some(entry) = map.get_mut(key) {
             entry.last_seen_ts = now_ts;
             return Some(entry.clone());
@@ -388,6 +388,40 @@ mod tests {
             .lookup_sticky("sess_persist_1")
             .expect("sticky binding should survive restart");
         assert!(binding.wrote_native_checkpoint);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn native_checkpoint_binding_survives_past_ttl_while_regular_binding_expires() {
+        let tmp = std::env::temp_dir().join(format!(
+            "easy-codex-pool-ttl-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut cfg = PoolConfig::default();
+        cfg.data_dir = tmp.clone();
+        cfg.sticky_session_ttl_secs = 60;
+
+        let store = AccountStore::open(&tmp).expect("open store");
+        let stale_ts = Utc::now().timestamp() - 48 * 3600; // 48 hours ago (> 24h / > 60s TTL)
+        store
+            .upsert_session_binding("sess_with_native_cp", "acc_orig", true, stale_ts)
+            .expect("insert cp binding");
+        store
+            .upsert_session_binding("sess_plain_expired", "acc_other", false, stale_ts)
+            .expect("insert plain binding");
+        drop(store);
+
+        let pool = AccountPool::open(cfg).expect("reopen pool");
+        let cp = pool
+            .lookup_sticky("sess_with_native_cp")
+            .expect("checkpoint binding must never expire");
+        assert_eq!(cp.account_id, "acc_orig");
+        assert!(cp.wrote_native_checkpoint);
+        assert!(
+            pool.lookup_sticky("sess_plain_expired").is_none(),
+            "regular session without native checkpoint should expire after TTL"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

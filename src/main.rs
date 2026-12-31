@@ -4,13 +4,17 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use easy_codex::config::{AppConfig, CompactFallback, standard_config_path};
+use easy_codex::logging::{
+    DEFAULT_MAX_LOG_BACKUPS, DEFAULT_MAX_LOG_BYTES, RotatingFileWriter, rotate_oversized_file,
+};
 use easy_codex::net;
 use easy_codex::pool::oauth::{OAuthRefresher, parse_codex_auth_file, run_browser_oauth_login};
 use easy_codex::pool::store::AccountStore;
 use easy_codex::proxy::{self, AppState};
 use easy_codex::quota;
-use easy_codex::safety::redact_id;
+use easy_codex::safety::{redact_id, redact_url};
 use easy_codex::service;
+use easy_codex::update::{self, DEFAULT_GITHUB_REPO, UpdateOptions};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -31,7 +35,11 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Start the local loopback proxy daemon in the foreground (HTTP SSE + WebSocket)
-    Serve,
+    Serve {
+        /// Optional path for size-rotated daemon log file (5 MiB x 3 backups, 0600 permissions)
+        #[arg(long)]
+        log_file: Option<PathBuf>,
+    },
     /// Show live daemon health, RSS memory usage, compaction metrics, and Codex integration status
     Status,
     /// Show live Codex 5h & weekly remaining quota for local Codex and all pool accounts
@@ -42,6 +50,27 @@ enum Commands {
     },
     /// Run a comprehensive self-check across binary, config, launchd service, proxy, Codex config, and pool
     Doctor,
+    /// Incrementally update Easy-Codex from GitHub Releases (precompiled) or GitHub source with automatic rollback
+    Update {
+        /// Only check if a newer version is available without installing
+        #[arg(long)]
+        check: bool,
+        /// Force incremental git pull + cargo build --release from GitHub source instead of Release binaries
+        #[arg(long)]
+        from_source: bool,
+        /// Install a specific GitHub Release tag (e.g. v0.1.1)
+        #[arg(long)]
+        version: Option<String>,
+        /// Reinstall even if already on the latest version
+        #[arg(long)]
+        force: bool,
+        /// Update binary only without restarting the running launchd daemon
+        #[arg(long)]
+        no_restart: bool,
+        /// Override GitHub repository (owner/name)
+        #[arg(long, default_value = DEFAULT_GITHUB_REPO)]
+        repo: String,
+    },
     /// Install, inspect, restart, or uninstall the macOS launchd auto-start background service
     Service {
         #[command(subcommand)]
@@ -172,14 +201,13 @@ enum ConfigCommands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("easy_codex=info,warn"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .init();
-
     let cli = Cli::parse();
+
+    let log_file = match &cli.command {
+        Commands::Serve { log_file } => log_file.clone(),
+        _ => None,
+    };
+    init_tracing(log_file.as_deref())?;
 
     match cli.command {
         Commands::Config { action } => {
@@ -201,16 +229,64 @@ async fn main() -> Result<()> {
             let cfg = AppConfig::load(cli.config.as_deref())?;
             service::run_doctor(&cfg).await
         }
+        Commands::Update {
+            check,
+            from_source,
+            version,
+            force,
+            no_restart,
+            repo,
+        } => {
+            let cfg = AppConfig::load(cli.config.as_deref())?;
+            update::run_update(
+                &cfg,
+                UpdateOptions {
+                    check_only: check,
+                    from_source,
+                    target_version: version,
+                    force,
+                    no_restart,
+                    repo,
+                },
+            )
+            .await
+        }
         Commands::Service { action } => {
             let cfg = AppConfig::load(cli.config.as_deref())?;
             handle_service_cmd(&cfg, action).await
         }
         Commands::Uninstall { purge } => service::full_uninstall(purge),
-        Commands::Serve => {
+        Commands::Serve { .. } => {
             let cfg = AppConfig::load(cli.config.as_deref())?;
             run_server(cfg).await
         }
     }
+}
+
+fn init_tracing(log_file: Option<&std::path::Path>) -> Result<()> {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("easy_codex=info,warn"));
+    if let Some(path) = log_file {
+        rotate_oversized_file(&service::stdout_log_path(), DEFAULT_MAX_LOG_BYTES);
+        rotate_oversized_file(&service::stderr_log_path(), DEFAULT_MAX_LOG_BYTES);
+        let writer = RotatingFileWriter::new(
+            path.to_path_buf(),
+            DEFAULT_MAX_LOG_BYTES,
+            DEFAULT_MAX_LOG_BACKUPS,
+        )?;
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .with_ansi(false)
+            .with_writer(writer)
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .init();
+    }
+    Ok(())
 }
 
 async fn handle_service_cmd(cfg: &AppConfig, action: ServiceCommands) -> Result<()> {
@@ -322,7 +398,7 @@ async fn handle_account_cmd(cfg: &AppConfig, action: AccountCommands) -> Result<
             Ok(())
         }
         AccountCommands::List => {
-            let accounts = store.list_accounts()?;
+            let accounts = store.list_account_metas()?;
             if cfg.pool.include_client_passthrough {
                 println!(
                     "本机 Codex 透传槽位: 已启用（A 号直接沿用官方 Codex 登录态，零刷新冲突）"
@@ -360,7 +436,7 @@ async fn handle_account_cmd(cfg: &AppConfig, action: AccountCommands) -> Result<
         AccountCommands::Check { id_or_label } => {
             let client = net::build_http_client(&cfg.server)?;
             let refresher = OAuthRefresher::new();
-            let accounts = store.list_accounts()?;
+            let accounts = store.list_account_metas()?;
             let targets: Vec<_> = match id_or_label {
                 Some(ref key) => accounts
                     .into_iter()
@@ -424,7 +500,7 @@ async fn run_server(cfg: AppConfig) -> Result<()> {
 
     let listener = tokio::net::TcpListener::bind(listen_addr).await?;
     let detected_proxy = net::resolve_upstream_proxy(&cfg.server.upstream_proxy, "chatgpt.com")
-        .map(|u| u.to_string())
+        .map(|u| redact_url(&u))
         .unwrap_or_else(|| "direct".to_string());
     tracing::info!(
         listen = %listen_addr,

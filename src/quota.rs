@@ -33,7 +33,7 @@ pub struct AccountQuotaReport {
 pub async fn run_quota_command(cfg: &AppConfig, as_json: bool) -> Result<()> {
     let client = net::build_http_client(&cfg.server)?;
     let store = AccountStore::open(&cfg.pool.data_dir)?;
-    let accounts = store.list_accounts()?;
+    let accounts = store.list_account_metas()?;
     let refresher = OAuthRefresher::new();
 
     let mut reports: Vec<AccountQuotaReport> = Vec::new();

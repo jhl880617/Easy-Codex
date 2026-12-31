@@ -1,11 +1,13 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use axum::extract::State;
 use axum::extract::ws::{Message as AxumMsg, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
+use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -24,7 +26,7 @@ use crate::net;
 use crate::pool::SelectedAccount;
 use crate::proxy::AppState;
 use crate::proxy::http::{execute_compaction_over_http, json_error};
-use crate::safety::{build_upstream_ws_headers, extract_session_key, redact_id};
+use crate::safety::{build_upstream_ws_headers, extract_session_key, redact_id, redact_url};
 
 type UpstreamStream = tokio_rustls::client::TlsStream<TcpStream>;
 
@@ -115,6 +117,7 @@ pub async fn handle_responses_ws(
         &upstream_ws_url,
         &upstream_headers,
         &state.config.server.upstream_proxy,
+        state.config.server.connect_timeout_secs,
     )
     .await
     {
@@ -195,36 +198,88 @@ async fn bridge_ws(
                                     if is_delta {
                                         // Per CodexPlusPlus #3142: WS delta frames with `previous_response_id`
                                         // only carry incremental items. Cannot rewrite natively on a new HTTP turn.
-                                        if plan == CompactionPlan::NativeRewrite {
-                                            match state.config.compact.fallback {
-                                                CompactFallback::Plaintext => {
-                                                    // Use our in-memory session history cache + `gpt-6-luna` plaintext!
-                                                    if session_key
-                                                        .as_deref()
-                                                        .and_then(|sk| state.history_cache.snapshot(sk))
-                                                        .is_some_and(|h| !h.is_empty())
-                                                    {
-                                                        plan = CompactionPlan::PlaintextSummary;
-                                                    } else {
-                                                        // No cached history yet; cannot synthesize without history.
+                                        let has_cached_history = session_key
+                                            .as_deref()
+                                            .and_then(|sk| state.history_cache.snapshot(sk))
+                                            .is_some_and(|h| !h.is_empty());
+                                        match plan {
+                                            CompactionPlan::NativeRewrite => {
+                                                match state.config.compact.fallback {
+                                                    CompactFallback::Plaintext => {
+                                                        // Use our in-memory session history cache + `gpt-6-luna` plaintext!
+                                                        if has_cached_history {
+                                                            plan = CompactionPlan::PlaintextSummary;
+                                                        } else {
+                                                            // NEVER silently forward to the main model when fallback = plaintext.
+                                                            state
+                                                                .metrics
+                                                                .compact_errors
+                                                                .fetch_add(1, Ordering::Relaxed);
+                                                            tracing::warn!(
+                                                                session = %session_key.as_deref().map(redact_id).unwrap_or_else(|| "-".into()),
+                                                                "blocked WS delta compaction without cached history to prevent unintended main-model spend (fallback=plaintext)"
+                                                            );
+                                                            let err_ev = json!({
+                                                                "type": "error",
+                                                                "error": {
+                                                                    "message": "WS delta compaction with previous_response_id has no cached session history (e.g. after service restart); blocked instead of spending main-model quota (compact.fallback = plaintext). Send a normal turn first or switch fallback to original_model."
+                                                                }
+                                                            });
+                                                            client_tx
+                                                                .send(AxumMsg::Text(err_ev.to_string().into()))
+                                                                .await?;
+                                                            continue;
+                                                        }
+                                                    }
+                                                    CompactFallback::OriginalModel => {
+                                                        // Explicitly configured to fall back to the original main model on existing WS.
+                                                        state
+                                                            .metrics
+                                                            .compact_fallback_original
+                                                            .fetch_add(1, Ordering::Relaxed);
                                                         should_sidechannel = false;
                                                     }
+                                                    CompactFallback::Error => {
+                                                        state
+                                                            .metrics
+                                                            .compact_errors
+                                                            .fetch_add(1, Ordering::Relaxed);
+                                                        let err_ev = json!({
+                                                            "type": "error",
+                                                            "error": {
+                                                                "message": "WS delta compaction with previous_response_id cannot rewrite model natively (compact.fallback = error)"
+                                                            }
+                                                        });
+                                                        client_tx
+                                                            .send(AxumMsg::Text(err_ev.to_string().into()))
+                                                            .await?;
+                                                        continue;
+                                                    }
                                                 }
-                                                CompactFallback::OriginalModel => {
-                                                    // Forward untouched on the existing WS connection.
-                                                    should_sidechannel = false;
-                                                }
-                                                CompactFallback::Error => {
+                                            }
+                                            CompactionPlan::PlaintextSummary => {
+                                                if !has_cached_history {
+                                                    state
+                                                        .metrics
+                                                        .compact_errors
+                                                        .fetch_add(1, Ordering::Relaxed);
+                                                    tracing::warn!(
+                                                        session = %session_key.as_deref().map(redact_id).unwrap_or_else(|| "-".into()),
+                                                        "blocked WS delta plaintext compaction without cached session history"
+                                                    );
                                                     let err_ev = json!({
                                                         "type": "error",
                                                         "error": {
-                                                            "message": "WS delta compaction with previous_response_id cannot rewrite model natively (compact.fallback = error)"
+                                                            "message": "WS delta plaintext compaction requires cached session history (e.g. after service restart); blocked to avoid summarizing missing context."
                                                         }
                                                     });
-                                                    client_tx.send(AxumMsg::Text(err_ev.to_string().into())).await?;
+                                                    client_tx
+                                                        .send(AxumMsg::Text(err_ev.to_string().into()))
+                                                        .await?;
                                                     continue;
                                                 }
                                             }
+                                            CompactionPlan::Passthrough => {}
                                         }
                                     }
 
@@ -407,6 +462,26 @@ async fn connect_upstream_ws(
     ws_url: &str,
     headers: &HeaderMap,
     configured_proxy: &str,
+    connect_timeout_secs: u64,
+) -> Result<WebSocketStream<ProxyTransport>> {
+    let timeout = Duration::from_secs(connect_timeout_secs.max(1));
+    tokio::time::timeout(
+        timeout,
+        connect_upstream_ws_inner(ws_url, headers, configured_proxy),
+    )
+    .await
+    .map_err(|_| {
+        anyhow!(
+            "upstream WebSocket connect/handshake timed out after {}s",
+            timeout.as_secs()
+        )
+    })?
+}
+
+async fn connect_upstream_ws_inner(
+    ws_url: &str,
+    headers: &HeaderMap,
+    configured_proxy: &str,
 ) -> Result<WebSocketStream<ProxyTransport>> {
     let parsed = Url::parse(ws_url).with_context(|| format!("invalid upstream ws url: {ws_url}"))?;
     let scheme = parsed.scheme();
@@ -462,7 +537,15 @@ async fn connect_upstream_ws(
     Ok(ws_stream)
 }
 
-async fn connect_via_http_proxy(proxy_url: &Url, target_host: &str, target_port: u16) -> Result<TcpStream> {
+async fn connect_via_http_proxy(
+    proxy_url: &Url,
+    target_host: &str,
+    target_port: u16,
+) -> Result<TcpStream> {
+    const MAX_PROXY_HEADER_LINES: usize = 64;
+    const MAX_PROXY_HEADER_BYTES: usize = 16 * 1024;
+
+    let safe_proxy = redact_url(proxy_url);
     let proxy_host = proxy_url
         .host_str()
         .ok_or_else(|| anyhow!("HTTP proxy URL missing host"))?;
@@ -470,23 +553,41 @@ async fn connect_via_http_proxy(proxy_url: &Url, target_host: &str, target_port:
 
     let mut stream = TcpStream::connect((proxy_host, proxy_port))
         .await
-        .with_context(|| format!("failed to connect to HTTP proxy {proxy_host}:{proxy_port}"))?;
+        .with_context(|| format!("failed to connect to HTTP proxy {safe_proxy}"))?;
 
-    let connect_req = format!(
-        "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
+    let mut connect_req = format!(
+        "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\nProxy-Connection: Keep-Alive\r\n"
     );
+    if !proxy_url.username().is_empty() || proxy_url.password().is_some() {
+        let raw_creds = format!(
+            "{}:{}",
+            proxy_url.username(),
+            proxy_url.password().unwrap_or("")
+        );
+        let encoded = base64::engine::general_purpose::STANDARD.encode(raw_creds.as_bytes());
+        connect_req.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
+    }
+    connect_req.push_str("\r\n");
+
     stream.write_all(connect_req.as_bytes()).await?;
     stream.flush().await?;
 
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
-    reader.read_line(&mut status_line).await?;
-    if !status_line.contains(" 200 ") {
-        bail!("HTTP proxy CONNECT tunnel rejected: {}", status_line.trim());
+    let mut total_bytes = reader.read_line(&mut status_line).await?;
+    if total_bytes == 0 || !status_line.contains(" 200 ") {
+        bail!(
+            "HTTP proxy {safe_proxy} CONNECT tunnel rejected (status_len={})",
+            status_line.trim().len()
+        );
     }
-    loop {
+    for _ in 0..MAX_PROXY_HEADER_LINES {
         let mut line = String::new();
         let n = reader.read_line(&mut line).await?;
+        total_bytes += n;
+        if total_bytes > MAX_PROXY_HEADER_BYTES {
+            bail!("HTTP proxy {safe_proxy} CONNECT response headers exceeded limit");
+        }
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }

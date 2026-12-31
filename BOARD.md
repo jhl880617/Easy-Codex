@@ -65,12 +65,15 @@ Easy-Codex/
 ├── install.sh             # 一键安装（编译 + 开机自启 + 崩溃保活 + 自动无损接入 Codex）
 ├── uninstall.sh           # 一键卸载（自动停服 + 回滚 ~/.codex/config.toml + 清理残留）
 └── src/
-    ├── main.rs            # CLI 入口 (serve / status / service / uninstall / account / config)
+    ├── main.rs            # CLI 入口 (serve / update / status / quota / doctor / service / uninstall / account / config)
     ├── config.rs          # TOML 配置加载与校验（默认 ~/.config/easy-codex/config.toml）
     ├── crypto.rs          # 本地 0600 密钥管理 + AES-256-GCM 加解密
+    ├── logging.rs         # 轻量标准库按大小轮转日志 (5 MiB × 3, 0600)
     ├── net.rs             # 上游代理自动探测（环境变量 + macOS scutil 系统代理）
-    ├── safety.rs          # 请求头/体强一致同步、脱敏日志、Codex 客户端标识保真
-    ├── service.rs         # macOS launchd 开机自启/崩溃保活、~/.codex/config.toml 无损接入与回滚
+    ├── quota.rs           # 本机 A 号 + 账号池多号 5h / 7 天额度查询
+    ├── safety.rs          # 请求头/体强一致同步、URL/错误脱敏日志、Codex 客户端标识保真
+    ├── service.rs         # macOS launchd 开机自启/崩溃保活、升级自动回滚、软链配置保护与无损接入
+    ├── update.rs          # 双轨增量自更新（GitHub Release 预编译 SHA-256 校验 / 源码增量编译 + 自动回滚）
     ├── compact/
     │   ├── mod.rs         # 压缩请求识别 (RemoteV2 / Inline / Unary) 与策略路由状态机
     │   ├── summary.rs     # easycodex1: 明文摘要打包/展开 + SSE/Unary 封装
@@ -94,3 +97,4 @@ Easy-Codex/
 - [x] Step 4：实现全路径压缩路由器（WS/HTTP/Unary `/responses/compact` + 三档 `fallback` 一键切换 + 25 项自动化测试全绿）
 - [x] Step 5：真机 `codex-cli 0.180.0` 全链路实测通过（`gpt-6.3-astra` 记忆暗号 → `/compact` 命中 `gpt-6-luna` → `gpt-6.3-astra` 精准回忆暗号；零环境变量下自动探测系统代理）
 - [x] Step 6：一键安装/卸载与崩溃保活全流程演练通过（`kill -9` 自动拉起、`uninstall --purge` 字节级无损回滚 `~/.codex/config.toml`、全新 `./install.sh` 跑通、常驻内存 **7.9 MB ~ 11.1 MB RSS**）
+- [x] Step 7（v0.1.1 稳定性与自更新）：修复 WS 增量压缩无缓存防误烧主模型、Unary 200 空体校验、代理 URL 与非 JSON 错误正文彻底脱敏、原生密文会话绑定永不过期；实现跨进程 OAuth 文件排他锁、WS 建连/握手超时、安装升级自动回滚与软链配置保护；新增双轨增量更新 `easy-codex update` 与 GitHub Release 自动构建 workflow；落地会话内存字节预算（2 MiB/会话、16 MiB 全局）、SQLite 元数据零解密选号、16 MiB 压缩响应上限与 5 MiB×3 日志自动轮转

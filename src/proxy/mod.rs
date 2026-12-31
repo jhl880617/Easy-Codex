@@ -18,7 +18,7 @@ use crate::compact::memory::SessionHistoryCache;
 use crate::config::AppConfig;
 use crate::net;
 use crate::pool::AccountPool;
-use crate::pool::store::AccountStatus;
+use crate::safety::{redact_proxy_setting, redact_url};
 
 #[derive(Debug)]
 pub struct ProxyMetrics {
@@ -132,17 +132,13 @@ pub fn router(state: Arc<AppState>) -> Router {
 }
 
 async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let accounts = state.pool.store().list_accounts().unwrap_or_default();
-    let account_count = accounts.len();
-    let active_count = accounts
-        .iter()
-        .filter(|a| a.status == AccountStatus::Active)
-        .count();
+    let (account_count, active_count) = state.pool.store().count_accounts().unwrap_or((0, 0));
     let detected_proxy = net::resolve_upstream_proxy(
         &state.config.server.upstream_proxy,
         "chatgpt.com",
     )
-    .map(|u| u.to_string());
+    .map(|u| redact_url(&u));
+    let cache_stats = state.history_cache.stats();
 
     axum::Json(json!({
         "status": "ok",
@@ -151,7 +147,7 @@ async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "pid": std::process::id(),
         "uptime_secs": state.metrics.started_at.elapsed().as_secs(),
         "listen": state.config.server.listen,
-        "upstream_proxy": state.config.server.upstream_proxy,
+        "upstream_proxy": redact_proxy_setting(&state.config.server.upstream_proxy),
         "detected_proxy": detected_proxy,
         "compact_enabled": state.config.compact.enabled,
         "compact_model": state.config.compact.model,
@@ -168,6 +164,8 @@ async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "compact_plaintext_ok": state.metrics.compact_plaintext_ok.load(Ordering::Relaxed),
             "compact_fallback_original": state.metrics.compact_fallback_original.load(Ordering::Relaxed),
             "compact_errors": state.metrics.compact_errors.load(Ordering::Relaxed),
+            "history_cache_sessions": cache_stats.sessions,
+            "history_cache_bytes": cache_stats.total_bytes,
         }
     }))
 }

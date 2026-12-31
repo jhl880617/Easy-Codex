@@ -417,7 +417,18 @@ impl OAuthRefresher {
         let lock = self.account_lock(&acc.id);
         let _guard = lock.lock().await;
 
-        // Re-check inside per-account lock in case a concurrent turn already refreshed it.
+        // Cross-process exclusive file lock so `serve`, `quota`, and `account check`
+        // never race on the same single-use OAuth refresh token across processes.
+        let lock_dir = store.data_dir().join("locks");
+        let lock_account_id = acc.id.clone();
+        let _file_lock = tokio::task::spawn_blocking(move || {
+            acquire_cross_process_refresh_lock(&lock_dir, &lock_account_id)
+        })
+        .await
+        .context("cross-process OAuth lock task failed")??;
+
+        // Re-check inside BOTH in-process and cross-process locks in case another
+        // turn or process already refreshed this account.
         let fresh = store
             .get_account(&acc.id)?
             .ok_or_else(|| anyhow!("account disappeared during refresh: {}", acc.id))?;
@@ -559,6 +570,45 @@ fn needs_refresh(acc: &StoredAccount, leeway_secs: u64) -> bool {
     };
     let now = Utc::now().timestamp();
     exp <= now + leeway_secs as i64
+}
+
+struct CrossProcessRefreshLock {
+    file: std::fs::File,
+}
+
+impl Drop for CrossProcessRefreshLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn acquire_cross_process_refresh_lock(
+    lock_dir: &Path,
+    account_id: &str,
+) -> Result<CrossProcessRefreshLock> {
+    crate::crypto::ensure_secure_dir(lock_dir)?;
+    let safe_id: String = account_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let lock_path = lock_dir.join(format!("refresh_{safe_id}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("failed to open OAuth refresh lock {}", lock_path.display()))?;
+    let _ = crate::crypto::set_file_mode_0600(&lock_path);
+    file.lock()
+        .with_context(|| format!("failed to acquire cross-process lock {}", lock_path.display()))?;
+    Ok(CrossProcessRefreshLock { file })
 }
 
 fn apply_transient_backoff(

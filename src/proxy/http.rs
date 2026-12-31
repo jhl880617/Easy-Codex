@@ -6,6 +6,7 @@ use axum::body::{Body, to_bytes};
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 
@@ -21,16 +22,17 @@ use crate::pool::SelectedAccount;
 use crate::proxy::AppState;
 use crate::safety::{
     build_upstream_http_headers, extract_session_key, filter_downstream_response_headers,
-    redact_id, sync_model_headers_and_metadata,
+    redact_id, sanitize_error_for_log, sync_model_headers_and_metadata,
 };
 
 const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_COMPACT_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct ExecutedCompaction {
     pub status: StatusCode,
     pub headers: HeaderMap,
-    pub sse_bytes: Vec<u8>,
+    pub sse_bytes: Bytes,
     pub ws_events: Vec<Value>,
     pub wrote_native_checkpoint: bool,
     pub used_model: String,
@@ -262,154 +264,176 @@ pub async fn handle_responses_compact_unary(
     let attempt = send_buffered_post(&state, &url, &native_headers, &native_body).await;
     match attempt {
         Ok(resp) if resp.status.is_success() => {
-            state.circuit_breaker.record_success(&cb_key);
-            state
-                .metrics
-                .compact_native_ok
-                .fetch_add(1, Ordering::Relaxed);
-            if let Some(ref sel) = selected {
+            if validate_native_unary_compaction_json(&resp.bytes) {
+                state.circuit_breaker.record_success(&cb_key);
                 state
-                    .pool
-                    .mark_session_native_checkpoint(session_key.as_deref(), &sel.account_id);
+                    .metrics
+                    .compact_native_ok
+                    .fetch_add(1, Ordering::Relaxed);
+                if let Some(ref sel) = selected {
+                    state
+                        .pool
+                        .mark_session_native_checkpoint(session_key.as_deref(), &sel.account_id);
+                }
+                tracing::info!(
+                    session = %sid_log,
+                    model = %target_model,
+                    "native unary /responses/compact succeeded on compact.model"
+                );
+                return build_buffered_response(resp);
             }
-            tracing::info!(
-                session = %sid_log,
-                model = %target_model,
-                "native unary /responses/compact succeeded on compact.model"
-            );
-            build_buffered_response(resp)
+            let reason =
+                "unary compact HTTP 200 returned empty or incomplete compaction payload".to_string();
+            tracing::warn!(session = %sid_log, reason = %reason, "native unary compact returned invalid 200 payload; invoking fallback");
+            handle_unary_native_failure(
+                &state,
+                &url,
+                &incoming_headers,
+                &body_json,
+                &target_model,
+                &effort,
+                selected.as_ref(),
+                session_key.as_deref(),
+                &cb_key,
+                query.as_deref(),
+                reason,
+                None,
+            )
+            .await
         }
         Ok(resp) => {
             let reason = format!(
                 "unary compact HTTP {}: {}",
                 resp.status.as_u16(),
-                extract_safe_error_snippet(&resp.bytes)
+                sanitize_error_for_log(&resp.bytes)
             );
             tracing::warn!(session = %sid_log, reason = %reason, "native unary compact rejected; invoking fallback");
-            match state.config.compact.fallback {
-                CompactFallback::Plaintext => {
-                    run_unary_plaintext_compaction(
-                        &state,
-                        &incoming_headers,
-                        &body_json,
-                        &target_model,
-                        &effort,
-                        selected.as_ref(),
-                        session_key.as_deref(),
-                        &cb_key,
-                        query.as_deref(),
-                    )
-                    .await
-                }
-                CompactFallback::OriginalModel => {
-                    let mut orig_body = body_json.clone();
-                    let mut orig_headers = build_upstream_http_headers(
-                        &incoming_headers,
-                        selected.as_ref().and_then(|s| s.injection.as_ref()),
-                    );
-                    sync_model_headers_and_metadata(&mut orig_headers, &mut orig_body);
-                    match send_buffered_post(&state, &url, &orig_headers, &orig_body).await {
-                        Ok(orig_resp) => {
-                            if orig_resp.status.is_success() {
-                                state.circuit_breaker.record_success(&cb_key);
-                                state
-                                    .metrics
-                                    .compact_fallback_original
-                                    .fetch_add(1, Ordering::Relaxed);
-                                if let Some(ref sel) = selected {
-                                    state.pool.mark_session_native_checkpoint(
-                                        session_key.as_deref(),
-                                        &sel.account_id,
-                                    );
-                                }
-                            } else {
-                                state.circuit_breaker.record_failure(&cb_key, &reason);
-                                state
-                                    .metrics
-                                    .compact_errors
-                                    .fetch_add(1, Ordering::Relaxed);
-                            }
-                            build_buffered_response(orig_resp)
-                        }
-                        Err(e) => {
-                            state
-                                .circuit_breaker
-                                .record_failure(&cb_key, &e.to_string());
-                            state
-                                .metrics
-                                .compact_errors
-                                .fetch_add(1, Ordering::Relaxed);
-                            json_error(StatusCode::BAD_GATEWAY, &e.to_string())
-                        }
-                    }
-                }
-                CompactFallback::Error => {
-                    state.circuit_breaker.record_failure(&cb_key, &reason);
-                    state
-                        .metrics
-                        .compact_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                    build_buffered_response(resp)
-                }
-            }
+            handle_unary_native_failure(
+                &state,
+                &url,
+                &incoming_headers,
+                &body_json,
+                &target_model,
+                &effort,
+                selected.as_ref(),
+                session_key.as_deref(),
+                &cb_key,
+                query.as_deref(),
+                reason,
+                Some(resp),
+            )
+            .await
         }
         Err(e) => {
             let reason = format!("unary compact transport error: {e}");
             tracing::warn!(session = %sid_log, reason = %reason, "native unary compact failed; invoking fallback");
-            match state.config.compact.fallback {
-                CompactFallback::Plaintext => {
-                    run_unary_plaintext_compaction(
-                        &state,
-                        &incoming_headers,
-                        &body_json,
-                        &target_model,
-                        &effort,
-                        selected.as_ref(),
-                        session_key.as_deref(),
-                        &cb_key,
-                        query.as_deref(),
-                    )
-                    .await
-                }
-                CompactFallback::OriginalModel => {
-                    let mut orig_body = body_json.clone();
-                    let mut orig_headers = build_upstream_http_headers(
-                        &incoming_headers,
-                        selected.as_ref().and_then(|s| s.injection.as_ref()),
-                    );
-                    sync_model_headers_and_metadata(&mut orig_headers, &mut orig_body);
-                    match send_buffered_post(&state, &url, &orig_headers, &orig_body).await {
-                        Ok(orig_resp) => {
-                            if orig_resp.status.is_success() {
-                                state
-                                    .metrics
-                                    .compact_fallback_original
-                                    .fetch_add(1, Ordering::Relaxed);
-                            } else {
-                                state
-                                    .metrics
-                                    .compact_errors
-                                    .fetch_add(1, Ordering::Relaxed);
-                            }
-                            build_buffered_response(orig_resp)
-                        }
-                        Err(e2) => {
+            handle_unary_native_failure(
+                &state,
+                &url,
+                &incoming_headers,
+                &body_json,
+                &target_model,
+                &effort,
+                selected.as_ref(),
+                session_key.as_deref(),
+                &cb_key,
+                query.as_deref(),
+                reason,
+                None,
+            )
+            .await
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_unary_native_failure(
+    state: &Arc<AppState>,
+    url: &str,
+    incoming_headers: &HeaderMap,
+    body_json: &Value,
+    target_model: &str,
+    effort: &str,
+    selected: Option<&SelectedAccount>,
+    session_key: Option<&str>,
+    cb_key: &str,
+    query: Option<&str>,
+    reason: String,
+    upstream_err_resp: Option<BufferedResponse>,
+) -> Response {
+    match state.config.compact.fallback {
+        CompactFallback::Plaintext => {
+            run_unary_plaintext_compaction(
+                state,
+                incoming_headers,
+                body_json,
+                target_model,
+                effort,
+                selected,
+                session_key,
+                cb_key,
+                query,
+            )
+            .await
+        }
+        CompactFallback::OriginalModel => {
+            let mut orig_body = body_json.clone();
+            let mut orig_headers = build_upstream_http_headers(
+                incoming_headers,
+                selected.and_then(|s| s.injection.as_ref()),
+            );
+            sync_model_headers_and_metadata(&mut orig_headers, &mut orig_body);
+            match send_buffered_post(state, url, &orig_headers, &orig_body).await {
+                Ok(orig_resp) => {
+                    if orig_resp.status.is_success()
+                        && validate_native_unary_compaction_json(&orig_resp.bytes)
+                    {
+                        state.circuit_breaker.record_success(cb_key);
+                        state
+                            .metrics
+                            .compact_fallback_original
+                            .fetch_add(1, Ordering::Relaxed);
+                        if let Some(sel) = selected {
                             state
-                                .metrics
-                                .compact_errors
-                                .fetch_add(1, Ordering::Relaxed);
-                            json_error(StatusCode::BAD_GATEWAY, &e2.to_string())
+                                .pool
+                                .mark_session_native_checkpoint(session_key, &sel.account_id);
+                        }
+                        build_buffered_response(orig_resp)
+                    } else {
+                        state.circuit_breaker.record_failure(cb_key, &reason);
+                        state
+                            .metrics
+                            .compact_errors
+                            .fetch_add(1, Ordering::Relaxed);
+                        if orig_resp.status.is_success() {
+                            json_error(
+                                StatusCode::BAD_GATEWAY,
+                                "original model unary compact returned empty/incomplete payload",
+                            )
+                        } else {
+                            build_buffered_response(orig_resp)
                         }
                     }
                 }
-                CompactFallback::Error => {
-                    state.circuit_breaker.record_failure(&cb_key, &reason);
+                Err(e) => {
+                    state.circuit_breaker.record_failure(cb_key, &e.to_string());
                     state
                         .metrics
                         .compact_errors
                         .fetch_add(1, Ordering::Relaxed);
-                    json_error(StatusCode::BAD_GATEWAY, &reason)
+                    json_error(StatusCode::BAD_GATEWAY, &e.to_string())
                 }
+            }
+        }
+        CompactFallback::Error => {
+            state.circuit_breaker.record_failure(cb_key, &reason);
+            state
+                .metrics
+                .compact_errors
+                .fetch_add(1, Ordering::Relaxed);
+            match upstream_err_resp {
+                Some(resp) => build_buffered_response(resp),
+                None => json_error(StatusCode::BAD_GATEWAY, &reason),
             }
         }
     }
@@ -466,7 +490,7 @@ async fn run_unary_plaintext_compaction(
         let reason = format!(
             "unary plaintext compaction HTTP {}: {}",
             resp.status.as_u16(),
-            extract_safe_error_snippet(&resp.bytes)
+            sanitize_error_for_log(&resp.bytes)
         );
         state.circuit_breaker.record_failure(cb_key, &reason);
         state
@@ -765,7 +789,7 @@ pub async fn execute_compaction_over_http(
             let reason = format!(
                 "upstream HTTP {} on native compaction ({})",
                 resp.status.as_u16(),
-                extract_safe_error_snippet(&resp.bytes)
+                sanitize_error_for_log(&resp.bytes)
             );
             tracing::warn!(session = %sid_log, reason = %reason, "native compaction rejected; invoking fallback");
             handle_native_failure(
@@ -802,7 +826,9 @@ pub async fn execute_compaction_over_http(
                 query,
                 StatusCode::BAD_GATEWAY,
                 reason.clone(),
-                serde_json::to_vec(&json!({"error": {"message": reason}})).unwrap_or_default(),
+                Bytes::from(
+                    serde_json::to_vec(&json!({"error": {"message": reason}})).unwrap_or_default(),
+                ),
                 HeaderMap::new(),
             )
             .await
@@ -824,7 +850,7 @@ async fn handle_native_failure(
     query: Option<&str>,
     upstream_status: StatusCode,
     reason: String,
-    upstream_err_bytes: Vec<u8>,
+    upstream_err_bytes: Bytes,
     upstream_err_headers: HeaderMap,
 ) -> anyhow::Result<ExecutedCompaction> {
     match state.config.compact.fallback {
@@ -941,7 +967,7 @@ async fn run_plaintext_compaction(
         let reason = format!(
             "plaintext compaction HTTP {}: {}",
             resp.status.as_u16(),
-            extract_safe_error_snippet(&resp.bytes)
+            sanitize_error_for_log(&resp.bytes)
         );
         state.circuit_breaker.record_failure(cb_key, &reason);
         state
@@ -1006,7 +1032,7 @@ async fn run_plaintext_compaction(
     Ok(ExecutedCompaction {
         status: StatusCode::OK,
         headers,
-        sse_bytes,
+        sse_bytes: Bytes::from(sse_bytes),
         ws_events,
         wrote_native_checkpoint: false,
         used_model: target_model.to_string(),
@@ -1017,7 +1043,7 @@ async fn run_plaintext_compaction(
 struct BufferedResponse {
     status: StatusCode,
     headers: HeaderMap,
-    bytes: Vec<u8>,
+    bytes: Bytes,
 }
 
 async fn send_buffered_responses(
@@ -1048,11 +1074,36 @@ async fn send_buffered_post(
 
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let out_headers = filter_downstream_response_headers(resp.headers());
-    let bytes = resp.bytes().await?.to_vec();
+    if let Some(cl) = resp.content_length()
+        && cl as usize > MAX_COMPACT_RESPONSE_BYTES
+    {
+        anyhow::bail!(
+            "upstream compaction response too large ({cl} bytes > limit {} bytes)",
+            MAX_COMPACT_RESPONSE_BYTES
+        );
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .map(|n| (n as usize).min(256 * 1024))
+        .unwrap_or(8 * 1024);
+    let mut buf = BytesMut::with_capacity(initial_cap);
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res?;
+        if buf.len().saturating_add(chunk.len()) > MAX_COMPACT_RESPONSE_BYTES {
+            anyhow::bail!(
+                "upstream compaction response exceeded max buffer limit ({} bytes)",
+                MAX_COMPACT_RESPONSE_BYTES
+            );
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
     Ok(BufferedResponse {
         status,
         headers: out_headers,
-        bytes,
+        bytes: buf.freeze(),
     })
 }
 
@@ -1216,17 +1267,45 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<u64> {
         .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
-fn extract_safe_error_snippet(bytes: &[u8]) -> String {
-    if let Ok(v) = serde_json::from_slice::<Value>(bytes)
-        && let Some(msg) = v
-            .pointer("/error/message")
-            .or_else(|| v.get("detail"))
-            .and_then(Value::as_str)
-    {
-        return msg.chars().take(180).collect();
+/// Validate that a 200 unary `/responses/compact` JSON reply is non-empty,
+/// has no error/failed/incomplete status, and contains at least one usable output item.
+fn validate_native_unary_compaction_json(raw: &[u8]) -> bool {
+    if raw.is_empty() {
+        return false;
     }
-    let s = String::from_utf8_lossy(bytes);
-    s.trim().chars().take(120).collect()
+    let Ok(v) = serde_json::from_slice::<Value>(raw) else {
+        return false;
+    };
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    if obj.get("error").is_some_and(|e| !e.is_null()) {
+        return false;
+    }
+    if matches!(
+        obj.get("status").and_then(Value::as_str),
+        Some("failed" | "incomplete" | "cancelled")
+    ) {
+        return false;
+    }
+    if let Some(output) = obj.get("output").and_then(Value::as_array) {
+        return !output.is_empty()
+            && output.iter().any(|it| {
+                let has_enc = it
+                    .get("encrypted_content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                let is_msg = it.get("type").and_then(Value::as_str) == Some("message")
+                    && it
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|c| !c.is_empty());
+                has_enc || is_msg
+            });
+    }
+    obj.get("encrypted_content")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
 }
 
 pub fn json_error(status: StatusCode, message: &str) -> Response {

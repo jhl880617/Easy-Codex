@@ -1,9 +1,11 @@
 pub mod compact;
 pub mod config;
 pub mod crypto;
+pub mod logging;
 pub mod net;
 pub mod pool;
 pub mod proxy;
 pub mod quota;
 pub mod safety;
 pub mod service;
+pub mod update;

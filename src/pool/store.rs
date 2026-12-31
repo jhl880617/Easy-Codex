@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::{Context, Result, anyhow};
@@ -74,6 +74,24 @@ impl std::fmt::Debug for StoredAccount {
     }
 }
 
+/// Lightweight account metadata without decrypting secret token columns.
+#[derive(Debug, Clone)]
+pub struct AccountMeta {
+    pub id: String,
+    pub label: String,
+    pub email: Option<String>,
+    pub chatgpt_account_id: Option<String>,
+    pub installation_id: String,
+    pub expires_at: Option<i64>,
+    pub status: AccountStatus,
+    pub cooldown_until: Option<i64>,
+    pub refresh_retry_after: Option<i64>,
+    pub refresh_fail_count: u32,
+    pub last_error: Option<String>,
+    pub last_used_at: Option<i64>,
+    pub created_at: i64,
+}
+
 pub struct NewAccountInput {
     pub label: String,
     pub email: Option<String>,
@@ -87,6 +105,7 @@ pub struct NewAccountInput {
 pub struct AccountStore {
     conn: Mutex<Connection>,
     secrets: SecretBox,
+    data_dir: PathBuf,
 }
 
 impl AccountStore {
@@ -100,6 +119,7 @@ impl AccountStore {
 
         conn.execute_batch(
             "
+            PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             CREATE TABLE IF NOT EXISTS accounts (
@@ -130,13 +150,24 @@ impl AccountStore {
         )
         .context("failed to initialize accounts table")?;
 
-        // Ensure WAL/SHM files stay private too if created.
+        // Ensure DB and WAL/SHM sidecar files stay 0600.
         let _ = set_file_mode_0600(&db_path);
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = data_dir.join(format!("pool.db{suffix}"));
+            if sidecar.exists() {
+                let _ = set_file_mode_0600(&sidecar);
+            }
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
             secrets,
+            data_dir: data_dir.to_path_buf(),
         })
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     pub fn upsert_account(&self, input: NewAccountInput) -> Result<StoredAccount> {
@@ -294,11 +325,143 @@ impl AccountStore {
         Ok(out)
     }
 
+    /// List lightweight account metadata without reading or decrypting token columns.
+    pub fn list_account_metas(&self) -> Result<Vec<AccountMeta>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("db mutex poisoned"))?;
+        let mut stmt = conn.prepare(
+            "
+            SELECT id, label, email, chatgpt_account_id, installation_id,
+                   expires_at, status, cooldown_until, refresh_retry_after,
+                   refresh_fail_count, last_error, last_used_at, created_at
+            FROM accounts
+            ORDER BY created_at ASC
+            ",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let status: String = row.get(6)?;
+            Ok(AccountMeta {
+                id: row.get(0)?,
+                label: row.get(1)?,
+                email: row.get(2)?,
+                chatgpt_account_id: row.get(3)?,
+                installation_id: row.get(4)?,
+                expires_at: row.get(5)?,
+                status: AccountStatus::from_str(&status),
+                cooldown_until: row.get(7)?,
+                refresh_retry_after: row.get(8)?,
+                refresh_fail_count: row.get(9)?,
+                last_error: row.get(10)?,
+                last_used_at: row.get(11)?,
+                created_at: row.get(12)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Count `(total_accounts, active_accounts)` without reading or decrypting tokens.
+    pub fn count_accounts(&self) -> Result<(usize, usize)> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("db mutex poisoned"))?;
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))?;
+        let active: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM accounts WHERE status = 'active'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((total.max(0) as usize, active.max(0) as usize))
+    }
+
+    /// Fetch and decrypt a single account by `id` or `label` directly via SQL.
     pub fn get_account(&self, id_or_label: &str) -> Result<Option<StoredAccount>> {
-        let all = self.list_accounts()?;
-        Ok(all
-            .into_iter()
-            .find(|a| a.id == id_or_label || a.label == id_or_label))
+        let conn = self.conn.lock().map_err(|_| anyhow!("db mutex poisoned"))?;
+        let row = conn
+            .query_row(
+                "
+                SELECT id, label, email, chatgpt_account_id, installation_id,
+                       access_token_enc, refresh_token_enc, id_token_enc, expires_at,
+                       status, cooldown_until, refresh_retry_after, refresh_fail_count,
+                       last_error, last_used_at, created_at
+                FROM accounts
+                WHERE id = ?1 OR label = ?1
+                LIMIT 1
+                ",
+                params![id_or_label],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Option<i64>>(8)?,
+                        row.get::<_, String>(9)?,
+                        row.get::<_, Option<i64>>(10)?,
+                        row.get::<_, Option<i64>>(11)?,
+                        row.get::<_, u32>(12)?,
+                        row.get::<_, Option<String>>(13)?,
+                        row.get::<_, Option<i64>>(14)?,
+                        row.get::<_, i64>(15)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let Some((
+            id,
+            label,
+            email,
+            chatgpt_account_id,
+            installation_id,
+            access_enc,
+            refresh_enc,
+            id_enc,
+            expires_at,
+            status,
+            cooldown_until,
+            refresh_retry_after,
+            refresh_fail_count,
+            last_error,
+            last_used_at,
+            created_at,
+        )) = row
+        else {
+            return Ok(None);
+        };
+
+        let access_token = self.secrets.decrypt(&access_enc)?;
+        let refresh_token = refresh_enc
+            .as_deref()
+            .map(|s| self.secrets.decrypt(s))
+            .transpose()?;
+        let id_token = id_enc
+            .as_deref()
+            .map(|s| self.secrets.decrypt(s))
+            .transpose()?;
+
+        Ok(Some(StoredAccount {
+            id,
+            label,
+            email,
+            chatgpt_account_id,
+            installation_id,
+            access_token,
+            refresh_token,
+            id_token,
+            expires_at,
+            status: AccountStatus::from_str(&status),
+            cooldown_until,
+            refresh_retry_after,
+            refresh_fail_count,
+            last_error,
+            last_used_at,
+            created_at,
+        }))
     }
 
     pub fn update_tokens(
@@ -461,13 +624,35 @@ impl AccountStore {
     }
 
     pub fn load_session_bindings(&self, min_last_seen_ts: i64) -> Result<Vec<(String, String, bool, i64)>> {
+        const MAX_PERSISTENT_CHECKPOINT_BINDINGS: i64 = 10_000;
         let conn = self.conn.lock().map_err(|_| anyhow!("db mutex poisoned"))?;
+        // Expire only non-checkpoint bindings; sessions that wrote a native encrypted compaction
+        // checkpoint MUST stay bound to their original account indefinitely to avoid cross-account decrypt failures.
         let _ = conn.execute(
-            "DELETE FROM session_bindings WHERE last_seen < ?1",
+            "DELETE FROM session_bindings WHERE wrote_native_checkpoint = 0 AND last_seen < ?1",
             params![min_last_seen_ts],
         );
+        // Guard against unbounded table growth for checkpoint bindings.
+        let _ = conn.execute(
+            "
+            DELETE FROM session_bindings
+            WHERE wrote_native_checkpoint = 1
+              AND session_key NOT IN (
+                  SELECT session_key
+                  FROM session_bindings
+                  WHERE wrote_native_checkpoint = 1
+                  ORDER BY last_seen DESC
+                  LIMIT ?1
+              )
+            ",
+            params![MAX_PERSISTENT_CHECKPOINT_BINDINGS],
+        );
         let mut stmt = conn.prepare(
-            "SELECT session_key, account_id, wrote_native_checkpoint, last_seen FROM session_bindings WHERE last_seen >= ?1",
+            "
+            SELECT session_key, account_id, wrote_native_checkpoint, last_seen
+            FROM session_bindings
+            WHERE wrote_native_checkpoint = 1 OR last_seen >= ?1
+            ",
         )?;
         let rows = stmt.query_map(params![min_last_seen_ts], |row| {
             let sk: String = row.get(0)?;

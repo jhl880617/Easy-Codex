@@ -294,6 +294,104 @@ pub fn redact_id(raw: &str) -> String {
     format!("{}…{}", &trimmed[..4], &trimmed[trimmed.len() - 4..])
 }
 
+/// Redact credentials and query string from a parsed proxy/endpoint URL for safe logging and `/healthz`.
+pub fn redact_url(url: &url::Url) -> String {
+    let scheme = url.scheme();
+    let host = url.host_str().unwrap_or("");
+    let has_creds = !url.username().is_empty() || url.password().is_some();
+    let port_part = url.port().map(|p| format!(":{p}")).unwrap_or_default();
+    if has_creds {
+        format!("{scheme}://***@{host}{port_part}")
+    } else {
+        format!("{scheme}://{host}{port_part}")
+    }
+}
+
+/// Redact proxy setting strings (`auto`, `direct`, or URLs that may embed `user:pass@`).
+pub fn redact_proxy_setting(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("auto")
+        || trimmed.eq_ignore_ascii_case("direct")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return trimmed.to_string();
+    }
+    if let Ok(u) = url::Url::parse(trimmed) {
+        return redact_url(&u);
+    }
+    if let Some((_, right)) = trimmed.rsplit_once('@') {
+        let host_part = right.split(['/', '?', '#']).next().unwrap_or(right);
+        return format!("***@{host_part}");
+    }
+    trimmed.split(['?', '#']).next().unwrap_or(trimmed).to_string()
+}
+
+/// Extract a strictly sanitized error summary from an upstream HTTP error body.
+///
+/// - For JSON errors: preserves safe error codes and redacts secret/token-like tokens from short messages.
+/// - For non-JSON bodies: NEVER logs raw body text to avoid leaking HTML/proxies/prompts/credentials.
+pub fn sanitize_error_for_log(bytes: &[u8]) -> String {
+    if let Ok(v) = serde_json::from_slice::<Value>(bytes) {
+        let code = v
+            .pointer("/error/code")
+            .or_else(|| v.pointer("/error/type"))
+            .or_else(|| v.get("code"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let msg = v
+            .pointer("/error/message")
+            .or_else(|| v.get("detail"))
+            .and_then(Value::as_str)
+            .map(|m| redact_sensitive_text(m, 160))
+            .filter(|s| !s.is_empty());
+        return match (code, msg) {
+            (Some(c), Some(m)) => format!("{c}: {m}"),
+            (Some(c), None) => c.to_string(),
+            (None, Some(m)) => m,
+            (None, None) => format!("json_error_body(len={})", bytes.len()),
+        };
+    }
+    format!("non_json_body(len={})", bytes.len())
+}
+
+fn redact_sensitive_text(raw: &str, max_chars: usize) -> String {
+    let mut out_tokens = Vec::new();
+    let mut prev_bearer = false;
+    for token in raw.split_whitespace() {
+        let clean = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']'));
+        let lower = clean.to_ascii_lowercase();
+        if prev_bearer {
+            out_tokens.push("[REDACTED]".to_string());
+            prev_bearer = false;
+            continue;
+        }
+        if lower == "bearer" {
+            out_tokens.push("Bearer".to_string());
+            prev_bearer = true;
+            continue;
+        }
+        if clean.starts_with("eyJ") && clean.len() >= 20
+            || lower.starts_with("sk-")
+            || lower.starts_with("sess_")
+            || lower.starts_with("easycodex1:")
+            || lower.starts_with("rt_")
+            || (clean.contains("://") && clean.contains('@'))
+        {
+            out_tokens.push("[REDACTED]".to_string());
+        } else {
+            out_tokens.push(token.to_string());
+        }
+    }
+    let joined = out_tokens.join(" ");
+    let mut result: String = joined.chars().take(max_chars).collect();
+    if joined.chars().count() > max_chars {
+        result.push('…');
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,5 +459,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cm_meta["model"], "gpt-6-luna");
+    }
+
+    #[test]
+    fn redacts_proxy_credentials_and_sanitizes_error_bodies() {
+        let u = url::Url::parse("http://alice:topsecret@127.0.0.1:7890/path?token=xyz").unwrap();
+        let redacted = redact_url(&u);
+        assert_eq!(redacted, "http://***@127.0.0.1:7890");
+        assert!(!redacted.contains("alice"));
+        assert!(!redacted.contains("topsecret"));
+        assert!(!redacted.contains("xyz"));
+
+        assert_eq!(
+            redact_proxy_setting("http://user:pw@proxy.local:8080"),
+            "http://***@proxy.local:8080"
+        );
+        assert_eq!(redact_proxy_setting("auto"), "auto");
+
+        // Non-JSON error body must never echo raw text into logs.
+        let raw_html = b"<html>Authorization: Bearer secret_token_12345</html>";
+        let non_json = sanitize_error_for_log(raw_html);
+        assert!(non_json.starts_with("non_json_body(len="));
+        assert!(!non_json.contains("secret_token_12345"));
+
+        // JSON error body keeps code and redacts secret tokens in message.
+        let json_err = br#"{"error":{"code":"invalid_auth","message":"bad Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc.def and sk-live12345"}}"#;
+        let sanitized = sanitize_error_for_log(json_err);
+        assert!(sanitized.contains("invalid_auth"));
+        assert!(!sanitized.contains("eyJhbGciOi"));
+        assert!(!sanitized.contains("sk-live12345"));
     }
 }

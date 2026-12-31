@@ -3,7 +3,6 @@ pub mod store;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use chrono::Utc;
@@ -22,7 +21,7 @@ pub const LOCAL_PASSTHROUGH_ID: &str = "__local_codex__";
 struct StickyBinding {
     account_id: String,
     wrote_native_checkpoint: bool,
-    last_seen: Instant,
+    last_seen_ts: i64,
 }
 
 #[derive(Debug, Default)]
@@ -56,11 +55,26 @@ pub struct AccountPool {
 impl AccountPool {
     pub fn open(cfg: PoolConfig) -> Result<Self> {
         let store = AccountStore::open(&cfg.data_dir)?;
+        let ttl = cfg.sticky_session_ttl_secs.max(60) as i64;
+        let min_ts = Utc::now().timestamp() - ttl;
+        let mut restored = HashMap::new();
+        if let Ok(rows) = store.load_session_bindings(min_ts) {
+            for (sk, account_id, wrote_native_checkpoint, last_seen_ts) in rows {
+                restored.insert(
+                    sk,
+                    StickyBinding {
+                        account_id,
+                        wrote_native_checkpoint,
+                        last_seen_ts,
+                    },
+                );
+            }
+        }
         Ok(Self {
             store,
             refresher: OAuthRefresher::new(),
             cfg,
-            sticky: Mutex::new(HashMap::new()),
+            sticky: Mutex::new(restored),
             local_state: Mutex::new(LocalPassthroughState::default()),
         })
     }
@@ -297,36 +311,85 @@ impl AccountPool {
     }
 
     fn lookup_sticky(&self, key: &str) -> Option<StickyBinding> {
-        let ttl = Duration::from_secs(self.cfg.sticky_session_ttl_secs.max(60));
+        let ttl = self.cfg.sticky_session_ttl_secs.max(60) as i64;
+        let now_ts = Utc::now().timestamp();
+        let min_ts = now_ts - ttl;
         let mut map = self.sticky.lock().ok()?;
-        let now = Instant::now();
-        map.retain(|_, v| now.duration_since(v.last_seen) < ttl);
+        map.retain(|_, v| v.last_seen_ts >= min_ts);
         if let Some(entry) = map.get_mut(key) {
-            entry.last_seen = now;
+            entry.last_seen_ts = now_ts;
             return Some(entry.clone());
         }
         None
     }
 
     fn bind_sticky(&self, key: &str, account_id: &str, wrote_checkpoint: bool) {
-        let Ok(mut map) = self.sticky.lock() else {
-            return;
+        let now_ts = Utc::now().timestamp();
+        let final_cp = {
+            let Ok(mut map) = self.sticky.lock() else {
+                return;
+            };
+            let entry = map
+                .entry(key.to_string())
+                .or_insert_with(|| StickyBinding {
+                    account_id: account_id.to_string(),
+                    wrote_native_checkpoint: wrote_checkpoint,
+                    last_seen_ts: now_ts,
+                });
+            if entry.account_id != account_id {
+                entry.account_id = account_id.to_string();
+                entry.wrote_native_checkpoint = wrote_checkpoint;
+            } else if wrote_checkpoint {
+                entry.wrote_native_checkpoint = true;
+            }
+            entry.last_seen_ts = now_ts;
+            entry.wrote_native_checkpoint
         };
-        let now = Instant::now();
-        let entry = map
-            .entry(key.to_string())
-            .or_insert_with(|| StickyBinding {
-                account_id: account_id.to_string(),
-                wrote_native_checkpoint: wrote_checkpoint,
-                last_seen: now,
-            });
-        if entry.account_id != account_id {
-            entry.account_id = account_id.to_string();
-            entry.wrote_native_checkpoint = wrote_checkpoint;
-        } else if wrote_checkpoint {
-            entry.wrote_native_checkpoint = true;
+        let _ = self
+            .store
+            .upsert_session_binding(key, account_id, final_cp, now_ts);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pool::store::NewAccountInput;
+
+    #[test]
+    fn sticky_binding_persists_across_pool_restart() {
+        let tmp = std::env::temp_dir().join(format!(
+            "easy-codex-sticky-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut cfg = PoolConfig::default();
+        cfg.data_dir = tmp.clone();
+
+        {
+            let pool = AccountPool::open(cfg.clone()).unwrap();
+            let acc = pool
+                .store()
+                .upsert_account(NewAccountInput {
+                    label: "b".into(),
+                    email: Some("b@example.com".into()),
+                    chatgpt_account_id: Some("acct_b".into()),
+                    access_token: "tok_b".into(),
+                    refresh_token: None,
+                    id_token: None,
+                    expires_at: Some(Utc::now().timestamp() + 3600),
+                })
+                .unwrap();
+            pool.mark_session_native_checkpoint(Some("sess_persist_1"), &acc.id);
         }
-        entry.last_seen = now;
+
+        // Simulate process crash & restart by opening a fresh AccountPool on the same data_dir.
+        let pool2 = AccountPool::open(cfg).unwrap();
+        let binding = pool2
+            .lookup_sticky("sess_persist_1")
+            .expect("sticky binding should survive restart");
+        assert!(binding.wrote_native_checkpoint);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

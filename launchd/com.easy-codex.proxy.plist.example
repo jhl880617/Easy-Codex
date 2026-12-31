@@ -33,7 +33,10 @@
     <true/>
 
     <key>ThrottleInterval</key>
-    <integer>5</integer>
+    <integer>1</integer>
+
+    <key>ExitTimeOut</key>
+    <integer>60</integer>
 
     <key>ProcessType</key>
     <string>Interactive</string>

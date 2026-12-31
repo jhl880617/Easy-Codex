@@ -33,6 +33,8 @@ enum Commands {
     Serve,
     /// Show live daemon health, RSS memory usage, compaction metrics, and Codex integration status
     Status,
+    /// Run a comprehensive self-check across binary, config, launchd service, proxy, Codex config, and pool
+    Doctor,
     /// Install, inspect, restart, or uninstall the macOS launchd auto-start background service
     Service {
         #[command(subcommand)]
@@ -183,6 +185,10 @@ async fn main() -> Result<()> {
         Commands::Status => {
             let cfg = AppConfig::load(cli.config.as_deref())?;
             service::print_status(&cfg).await
+        }
+        Commands::Doctor => {
+            let cfg = AppConfig::load(cli.config.as_deref())?;
+            service::run_doctor(&cfg).await
         }
         Commands::Service { action } => {
             let cfg = AppConfig::load(cli.config.as_deref())?;

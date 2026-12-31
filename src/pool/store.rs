@@ -120,6 +120,12 @@ impl AccountStore {
                 last_used_at INTEGER,
                 created_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS session_bindings (
+                session_key TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                wrote_native_checkpoint INTEGER NOT NULL DEFAULT 0,
+                last_seen INTEGER NOT NULL
+            );
             ",
         )
         .context("failed to initialize accounts table")?;
@@ -421,5 +427,59 @@ impl AccountStore {
             params![id_or_label],
         )?;
         Ok(rows > 0)
+    }
+
+    pub fn upsert_session_binding(
+        &self,
+        session_key: &str,
+        account_id: &str,
+        wrote_native_checkpoint: bool,
+        last_seen_ts: i64,
+    ) -> Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("db mutex poisoned"))?;
+        conn.execute(
+            "
+            INSERT INTO session_bindings (session_key, account_id, wrote_native_checkpoint, last_seen)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(session_key) DO UPDATE SET
+                account_id = excluded.account_id,
+                wrote_native_checkpoint = CASE
+                    WHEN session_bindings.account_id = excluded.account_id
+                    THEN MAX(session_bindings.wrote_native_checkpoint, excluded.wrote_native_checkpoint)
+                    ELSE excluded.wrote_native_checkpoint
+                END,
+                last_seen = excluded.last_seen
+            ",
+            params![
+                session_key,
+                account_id,
+                if wrote_native_checkpoint { 1i64 } else { 0i64 },
+                last_seen_ts
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_session_bindings(&self, min_last_seen_ts: i64) -> Result<Vec<(String, String, bool, i64)>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("db mutex poisoned"))?;
+        let _ = conn.execute(
+            "DELETE FROM session_bindings WHERE last_seen < ?1",
+            params![min_last_seen_ts],
+        );
+        let mut stmt = conn.prepare(
+            "SELECT session_key, account_id, wrote_native_checkpoint, last_seen FROM session_bindings WHERE last_seen >= ?1",
+        )?;
+        let rows = stmt.query_map(params![min_last_seen_ts], |row| {
+            let sk: String = row.get(0)?;
+            let aid: String = row.get(1)?;
+            let cp: i64 = row.get(2)?;
+            let ts: i64 = row.get(3)?;
+            Ok((sk, aid, cp != 0, ts))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 }

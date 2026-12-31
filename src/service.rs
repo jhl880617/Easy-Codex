@@ -357,6 +357,108 @@ pub async fn print_status(cfg: &AppConfig) -> Result<()> {
     Ok(())
 }
 
+pub async fn run_doctor(cfg: &AppConfig) -> Result<()> {
+    println!("=== Easy-Codex 一键体检 (doctor) ===");
+    let mut issues = 0u32;
+
+    let bin = installed_binary_path();
+    if bin.exists() {
+        println!("[OK]   已安装二进制  : {}", bin.display());
+    } else {
+        println!("[WARN] 二进制未安装  : {}（运行 ./install.sh 安装）", bin.display());
+        issues += 1;
+    }
+
+    let cfg_path = standard_config_path();
+    if cfg_path.exists() {
+        match AppConfig::load(Some(&cfg_path)) {
+            Ok(_) => println!("[OK]   配置文件有效  : {}", cfg_path.display()),
+            Err(e) => {
+                println!("[FAIL] 配置文件异常  : {} ({e})", cfg_path.display());
+                issues += 1;
+            }
+        }
+    } else {
+        println!("[WARN] 配置文件缺失  : {}", cfg_path.display());
+        issues += 1;
+    }
+
+    let plist = plist_path();
+    if plist.exists() {
+        println!("[OK]   开机自启配置  : {}", plist.display());
+    } else {
+        println!("[WARN] 开机自启未装  : {}（运行 easy-codex service install）", plist.display());
+        issues += 1;
+    }
+
+    match fetch_healthz(&cfg.server.listen).await {
+        Ok(h) => {
+            let pid = h.get("pid").and_then(Value::as_u64);
+            let rss = pid
+                .and_then(query_process_rss_kb)
+                .map(|kb| format!("{:.2} MB RSS", kb as f64 / 1024.0))
+                .unwrap_or_else(|| "-".into());
+            let proxy = h
+                .get("detected_proxy")
+                .and_then(Value::as_str)
+                .unwrap_or("直连");
+            println!(
+                "[OK]   守护进程健康  : PID={} | {} | 出网代理={}",
+                pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
+                rss,
+                proxy
+            );
+        }
+        Err(e) => {
+            println!("[FAIL] 守护进程无响应: {e}");
+            issues += 1;
+        }
+    }
+
+    let codex_cfg = codex_config_path();
+    if is_codex_config_attached(&codex_cfg) {
+        println!("[OK]   Codex 接入    : 已接入 {}", codex_cfg.display());
+    } else {
+        println!("[WARN] Codex 接入    : 未接入（当前为官方直连）");
+        issues += 1;
+    }
+
+    match crate::pool::store::AccountStore::open(&cfg.pool.data_dir) {
+        Ok(store) => {
+            let accounts = store.list_accounts().unwrap_or_default();
+            let bad = accounts
+                .iter()
+                .filter(|a| a.status == crate::pool::store::AccountStatus::NeedsReauth)
+                .count();
+            if bad > 0 {
+                println!(
+                    "[WARN] 账号池状态    : 共 {} 个池内账号，其中 {} 个需要重新登录 (needs_reauth)",
+                    accounts.len(),
+                    bad
+                );
+                issues += 1;
+            } else {
+                println!(
+                    "[OK]   账号池状态    : 池内 {} 个健康账号 | 纳入本机Codex主号={}",
+                    accounts.len(),
+                    cfg.pool.include_client_passthrough
+                );
+            }
+        }
+        Err(e) => {
+            println!("[FAIL] 加密账号库异常: {e}");
+            issues += 1;
+        }
+    }
+
+    if issues == 0 {
+        println!("\n体检结论：全部正常，可放心无感使用！");
+    } else {
+        println!("\n体检结论：发现 {issues} 项提醒，请按上方提示修复。");
+    }
+    Ok(())
+}
+
 pub fn print_logs(lines: usize) -> Result<()> {
     let mut printed = false;
     for (title, path) in [("stdout", stdout_log_path()), ("stderr", stderr_log_path())] {
@@ -651,7 +753,10 @@ fn render_launchd_plist(bin_path: &Path, config_path: &Path) -> String {
     <true/>
 
     <key>ThrottleInterval</key>
-    <integer>5</integer>
+    <integer>1</integer>
+
+    <key>ExitTimeOut</key>
+    <integer>60</integer>
 
     <key>ProcessType</key>
     <string>Interactive</string>

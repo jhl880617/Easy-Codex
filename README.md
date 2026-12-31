@@ -80,8 +80,9 @@ A 账号默认自动沿用你本机 Codex 的登录态；如需扩容第二个�
 
 ```bash
 ~/.local/bin/easy-codex status            # 查看 PID、实测 RSS 内存、代理探测、压缩命中统计
+~/.local/bin/easy-codex doctor            # 一键全面体检（二进制、配置、自启、代理、Codex 接入、账号池）
 ~/.local/bin/easy-codex service logs      # 查看最近 50 行脱敏日志（可核实每次 /compact 路由）
-~/.local/bin/easy-codex service restart   # 手动平滑重启后台服务
+~/.local/bin/easy-codex service restart   # 手动平滑重启后台服务（优雅等待进行中的压缩完成）
 ```
 
 ---

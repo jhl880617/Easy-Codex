@@ -79,6 +79,7 @@ A 账号默认自动沿用你本机 Codex 的登录态；如需扩容第二个�
 ## 状态监控与日志排查
 
 ```bash
+~/.local/bin/easy-codex quota             # 查看本机 A 号与账号池 B/C 号实时 5h / 7天剩余额度（支持 --json）
 ~/.local/bin/easy-codex status            # 查看 PID、实测 RSS 内存、代理探测、压缩命中统计
 ~/.local/bin/easy-codex doctor            # 一键全面体检（二进制、配置、自启、代理、Codex 接入、账号池）
 ~/.local/bin/easy-codex service logs      # 查看最近 50 行脱敏日志（可核实每次 /compact 路由）

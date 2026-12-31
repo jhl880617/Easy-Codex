@@ -4,5 +4,6 @@ pub mod crypto;
 pub mod net;
 pub mod pool;
 pub mod proxy;
+pub mod quota;
 pub mod safety;
 pub mod service;

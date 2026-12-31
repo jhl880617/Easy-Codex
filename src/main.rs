@@ -8,6 +8,7 @@ use easy_codex::net;
 use easy_codex::pool::oauth::{OAuthRefresher, parse_codex_auth_file, run_browser_oauth_login};
 use easy_codex::pool::store::AccountStore;
 use easy_codex::proxy::{self, AppState};
+use easy_codex::quota;
 use easy_codex::safety::redact_id;
 use easy_codex::service;
 use tracing_subscriber::EnvFilter;
@@ -33,6 +34,12 @@ enum Commands {
     Serve,
     /// Show live daemon health, RSS memory usage, compaction metrics, and Codex integration status
     Status,
+    /// Show live Codex 5h & weekly remaining quota for local Codex and all pool accounts
+    Quota {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a comprehensive self-check across binary, config, launchd service, proxy, Codex config, and pool
     Doctor,
     /// Install, inspect, restart, or uninstall the macOS launchd auto-start background service
@@ -185,6 +192,10 @@ async fn main() -> Result<()> {
         Commands::Status => {
             let cfg = AppConfig::load(cli.config.as_deref())?;
             service::print_status(&cfg).await
+        }
+        Commands::Quota { json } => {
+            let cfg = AppConfig::load(cli.config.as_deref())?;
+            quota::run_quota_command(&cfg, json).await
         }
         Commands::Doctor => {
             let cfg = AppConfig::load(cli.config.as_deref())?;

@@ -1,0 +1,337 @@
+pub mod oauth;
+pub mod store;
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use chrono::Utc;
+use reqwest::Client;
+
+use crate::config::{PoolConfig, PoolMode};
+use crate::pool::oauth::OAuthRefresher;
+use crate::pool::store::{AccountStatus, AccountStore, StoredAccount};
+use crate::safety::PoolCredentialInjection;
+
+/// Virtual account ID representing the local Codex CLI client's own `Authorization` header
+/// (zero refresh-token contention because official Codex CLI owns its own refresh lifecycle).
+pub const LOCAL_PASSTHROUGH_ID: &str = "__local_codex__";
+
+#[derive(Debug, Clone)]
+struct StickyBinding {
+    account_id: String,
+    wrote_native_checkpoint: bool,
+    last_seen: Instant,
+}
+
+#[derive(Debug, Default)]
+struct LocalPassthroughState {
+    last_used_at: i64,
+    cooldown_until: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SelectedAccount {
+    pub account_id: String,
+    pub label: String,
+    /// `Some(...)` when injecting managed pool credentials; `None` when forwarding local Codex auth untouched.
+    pub injection: Option<PoolCredentialInjection>,
+}
+
+impl SelectedAccount {
+    pub fn is_local_passthrough(&self) -> bool {
+        self.injection.is_none()
+    }
+}
+
+pub struct AccountPool {
+    store: AccountStore,
+    refresher: OAuthRefresher,
+    cfg: PoolConfig,
+    sticky: Mutex<HashMap<String, StickyBinding>>,
+    local_state: Mutex<LocalPassthroughState>,
+}
+
+impl AccountPool {
+    pub fn open(cfg: PoolConfig) -> Result<Self> {
+        let store = AccountStore::open(&cfg.data_dir)?;
+        Ok(Self {
+            store,
+            refresher: OAuthRefresher::new(),
+            cfg,
+            sticky: Mutex::new(HashMap::new()),
+            local_state: Mutex::new(LocalPassthroughState::default()),
+        })
+    }
+
+    pub fn store(&self) -> &AccountStore {
+        &self.store
+    }
+
+    pub fn refresher(&self) -> &OAuthRefresher {
+        &self.refresher
+    }
+
+    /// Select an account for a request.
+    ///
+    /// - When pool is empty and `pool.mode = passthrough_if_empty`, returns `Ok(None)` (zero-overhead passthrough).
+    /// - When pool has managed accounts AND `pool.mode = passthrough_if_empty` AND `include_client_passthrough = true`
+    ///   AND the incoming request carries Codex's own `Authorization` header, the local Codex account (`__local_codex__`)
+    ///   participates as a zero-contention peer alongside browser-logged-in pool accounts (A = local Codex, B/C = pool).
+    pub async fn select_for_request(
+        &self,
+        client: &Client,
+        session_key: Option<&str>,
+        has_native_checkpoint: bool,
+        client_has_auth: bool,
+    ) -> Result<Option<SelectedAccount>> {
+        let accounts = self.store.list_accounts()?;
+        if accounts.is_empty() {
+            return match self.cfg.mode {
+                PoolMode::PassthroughIfEmpty => Ok(None),
+                PoolMode::PoolOnly => bail!("account pool is empty (pool.mode = pool_only)"),
+            };
+        }
+
+        let now_ts = Utc::now().timestamp();
+        let mut eligible_managed: Vec<StoredAccount> = Vec::new();
+        for acc in &accounts {
+            match acc.status {
+                AccountStatus::Active => eligible_managed.push(acc.clone()),
+                AccountStatus::Cooldown => {
+                    if acc.cooldown_until.is_none_or(|until| until <= now_ts) {
+                        let _ = self.store.clear_expired_cooldown(&acc.id);
+                        let mut revived = acc.clone();
+                        revived.status = AccountStatus::Active;
+                        revived.cooldown_until = None;
+                        eligible_managed.push(revived);
+                    }
+                }
+                AccountStatus::NeedsReauth | AccountStatus::Disabled => {}
+            }
+        }
+
+        let local_allowed = self.cfg.mode == PoolMode::PassthroughIfEmpty
+            && self.cfg.include_client_passthrough
+            && client_has_auth;
+        let local_eligible = local_allowed && self.is_local_eligible(now_ts);
+
+        // Check sticky session binding first (safety & prompt cache priority).
+        let bound_info = session_key.and_then(|key| self.lookup_sticky(key));
+        let chosen_id: String = if let Some(binding) = bound_info {
+            let locked_by_checkpoint = binding.wrote_native_checkpoint || has_native_checkpoint;
+            let bound_available = if binding.account_id == LOCAL_PASSTHROUGH_ID {
+                local_eligible
+            } else {
+                eligible_managed.iter().any(|a| a.id == binding.account_id)
+            };
+
+            if bound_available {
+                binding.account_id
+            } else if locked_by_checkpoint || !self.cfg.allow_mid_session_failover {
+                let bound_label = if binding.account_id == LOCAL_PASSTHROUGH_ID {
+                    "local-codex"
+                } else {
+                    accounts
+                        .iter()
+                        .find(|a| a.id == binding.account_id)
+                        .map(|a| a.label.as_str())
+                        .unwrap_or("unknown")
+                };
+                if locked_by_checkpoint {
+                    bail!(
+                        "session is bound to account '{}' because it holds native encrypted compaction state; account is currently unavailable (start a new thread to switch accounts safely)",
+                        bound_label
+                    );
+                } else {
+                    bail!(
+                        "session is sticky-bound to account '{}' which is currently unavailable/cooling down (safety default: allow_mid_session_failover = false)",
+                        bound_label
+                    );
+                }
+            } else {
+                self.pick_lru_candidate(&eligible_managed, local_eligible)?
+            }
+        } else {
+            self.pick_lru_candidate(&eligible_managed, local_eligible)?
+        };
+
+        if chosen_id == LOCAL_PASSTHROUGH_ID {
+            self.touch_local_used(now_ts);
+            if let Some(key) = session_key {
+                self.bind_sticky(key, LOCAL_PASSTHROUGH_ID, has_native_checkpoint);
+            }
+            return Ok(Some(SelectedAccount {
+                account_id: LOCAL_PASSTHROUGH_ID.to_string(),
+                label: "local-codex".to_string(),
+                injection: None,
+            }));
+        }
+
+        let fresh = self
+            .refresher
+            .ensure_fresh(&self.store, &self.cfg, client, &chosen_id)
+            .await?;
+
+        let _ = self.store.touch_last_used(&fresh.id);
+        if let Some(key) = session_key {
+            self.bind_sticky(key, &fresh.id, has_native_checkpoint);
+        }
+
+        Ok(Some(SelectedAccount {
+            account_id: fresh.id.clone(),
+            label: fresh.label.clone(),
+            injection: Some(PoolCredentialInjection {
+                access_token: fresh.access_token,
+                chatgpt_account_id: fresh.chatgpt_account_id,
+                installation_id: fresh.installation_id,
+            }),
+        }))
+    }
+
+    /// Record that a session received a native OpenAI-sealed compaction block from `account_id`,
+    /// permanently pinning that session to `account_id` to prevent cross-account decryption failures.
+    pub fn mark_session_native_checkpoint(&self, session_key: Option<&str>, account_id: &str) {
+        let Some(key) = session_key else {
+            return;
+        };
+        self.bind_sticky(key, account_id, true);
+    }
+
+    /// Report a true upstream 429 rate-limit response.
+    /// Safety invariant: compaction failures NEVER cool down a healthy account.
+    pub fn report_rate_limited(
+        &self,
+        account_id: &str,
+        retry_after_secs: Option<u64>,
+        is_compaction: bool,
+    ) {
+        if is_compaction {
+            tracing::warn!(
+                account_id = %account_id,
+                "ignoring 429 from compaction request so healthy account is not cooled down"
+            );
+            return;
+        }
+        let secs = retry_after_secs.unwrap_or(self.cfg.cooldown_429_secs).max(30);
+        let until = Utc::now().timestamp() + secs as i64;
+
+        if account_id == LOCAL_PASSTHROUGH_ID {
+            if let Ok(mut st) = self.local_state.lock() {
+                st.cooldown_until = Some(until);
+            }
+            tracing::warn!(
+                account = "local-codex",
+                cooldown_secs = secs,
+                "local Codex passthrough account placed into 429 cooldown"
+            );
+            return;
+        }
+
+        if let Err(e) = self
+            .store
+            .mark_cooldown(account_id, until, &format!("HTTP 429 cooldown for {secs}s"))
+        {
+            tracing::error!(error = %e, "failed to record account 429 cooldown");
+        } else {
+            tracing::warn!(
+                account_id = %account_id,
+                cooldown_secs = secs,
+                "account placed into 429 cooldown"
+            );
+        }
+    }
+
+    fn is_local_eligible(&self, now_ts: i64) -> bool {
+        let Ok(mut st) = self.local_state.lock() else {
+            return true;
+        };
+        if let Some(until) = st.cooldown_until {
+            if until > now_ts {
+                return false;
+            }
+            st.cooldown_until = None;
+        }
+        true
+    }
+
+    fn touch_local_used(&self, now_ts: i64) {
+        if let Ok(mut st) = self.local_state.lock() {
+            st.last_used_at = now_ts;
+        }
+    }
+
+    fn local_last_used(&self) -> i64 {
+        self.local_state
+            .lock()
+            .map(|st| st.last_used_at)
+            .unwrap_or(0)
+    }
+
+    fn pick_lru_candidate(
+        &self,
+        eligible_managed: &[StoredAccount],
+        local_eligible: bool,
+    ) -> Result<String> {
+        let mut best: Option<(i64, String)> = None;
+
+        // Prefer local-codex on first-ever tie (last_used == 0) so primary account is used naturally first,
+        // then round-robin cleanly across local-codex and browser-logged-in pool accounts by LRU.
+        if local_eligible {
+            best = Some((self.local_last_used(), LOCAL_PASSTHROUGH_ID.to_string()));
+        }
+
+        for acc in eligible_managed {
+            let ts = acc.last_used_at.unwrap_or(0);
+            let replace = match &best {
+                None => true,
+                Some((best_ts, _)) => ts < *best_ts,
+            };
+            if replace {
+                best = Some((ts, acc.id.clone()));
+            }
+        }
+
+        best.map(|(_, id)| id).ok_or_else(bail_msg)
+    }
+
+    fn lookup_sticky(&self, key: &str) -> Option<StickyBinding> {
+        let ttl = Duration::from_secs(self.cfg.sticky_session_ttl_secs.max(60));
+        let mut map = self.sticky.lock().ok()?;
+        let now = Instant::now();
+        map.retain(|_, v| now.duration_since(v.last_seen) < ttl);
+        if let Some(entry) = map.get_mut(key) {
+            entry.last_seen = now;
+            return Some(entry.clone());
+        }
+        None
+    }
+
+    fn bind_sticky(&self, key: &str, account_id: &str, wrote_checkpoint: bool) {
+        let Ok(mut map) = self.sticky.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        let entry = map
+            .entry(key.to_string())
+            .or_insert_with(|| StickyBinding {
+                account_id: account_id.to_string(),
+                wrote_native_checkpoint: wrote_checkpoint,
+                last_seen: now,
+            });
+        if entry.account_id != account_id {
+            entry.account_id = account_id.to_string();
+            entry.wrote_native_checkpoint = wrote_checkpoint;
+        } else if wrote_checkpoint {
+            entry.wrote_native_checkpoint = true;
+        }
+        entry.last_seen = now;
+    }
+}
+
+fn bail_msg() -> anyhow::Error {
+    anyhow::anyhow!(
+        "no active accounts available in pool (all cooling down, disabled, or need reauth)"
+    )
+}

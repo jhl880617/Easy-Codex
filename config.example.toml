@@ -1,0 +1,50 @@
+[server]
+# 仅允许本机回环地址，禁止暴露到局域网/公网
+listen = "127.0.0.1:18080"
+upstream_base_url = "https://chatgpt.com/backend-api/codex"
+# 上游出网代理：
+# - "auto"                 : （默认）优先读取 HTTPS_PROXY/HTTP_PROXY，为空时自动读取 macOS 系统代理（兼容 FlClash/Clash）
+# - "direct"               : 强制直连不走代理
+# - "http://127.0.0.1:7890": 手动指定固定 HTTP/HTTPS 代理
+upstream_proxy = "auto"
+connect_timeout_secs = 30
+request_timeout_secs = 300
+
+[compact]
+enabled = true
+# 压缩专用模型（账号池内模型，默认最新 luna）
+model = "gpt-6-luna"
+# 可选："low" | "medium" | "high" | ""（留空表示沿用客户端原设置）
+reasoning_effort = ""
+# 压缩主模式：
+# - "native"    : 优先走原生远程加密压缩（保留最高信息保真度）
+# - "plaintext" : 始终走明文摘要压缩（不绑单号密文）
+mode = "native"
+# 当 mode = "native" 且原生改派失败时的兜底开关（也可用 `easy-codex config set-fallback` 一键切换）：
+# - "plaintext"      : （默认）仍由 compact.model 走明文摘要压缩，绝不烧主模型额度
+# - "original_model" : 回退原主模型（如 gpt-6.3-astra）走原生远程加密压缩
+# - "error"          : 不兜底，直接返回上游错误
+fallback = "plaintext"
+timeout_secs = 240
+circuit_breaker_failures = 3
+circuit_breaker_cooldown_secs = 180
+
+[pool]
+# - "passthrough_if_empty" : （默认）池空时直接透传本机 Codex 登录态（零刷新冲突）
+# - "pool_only"            : 强制仅使用本地账号池
+mode = "passthrough_if_empty"
+# 当通过 `easy-codex account login` 添加了 B 账号后，是否自动把本机 Codex 客户端自带的 A 账号
+# 作为免刷新透传槽位一并纳入多号轮询（默认 true：A 账号由官方 Codex 自己维护，B 账号由本池维护，零抢刷冲突）
+include_client_passthrough = true
+# 加密数据库与密钥存放目录（默认 ~/.local/share/easy-codex，自动设 0600 权限）
+data_dir = "~/.local/share/easy-codex"
+# 安全优先：默认禁止同一会话中途硬切号（保护 Prompt Cache 与原生密文，且更像原生客户端行为）
+# 设为 true 后，仅在未签发原生密文的会话遇真 429 时才允许尝试切号
+allow_mid_session_failover = false
+cooldown_429_secs = 300
+sticky_session_ttl_secs = 86400
+refresh_leeway_secs = 300
+oauth_client_id = "app_EMoamEEZ73f0CkXaXp7hrann"
+oauth_authorize_endpoint = "https://auth.openai.com/oauth/authorize"
+oauth_token_endpoint = "https://auth.openai.com/oauth/token"
+oauth_redirect_port = 1455

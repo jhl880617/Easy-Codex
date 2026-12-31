@@ -570,10 +570,11 @@ pub fn parse_sha256_for_asset(sums_txt: &str, asset_name: &str) -> Option<String
         let mut parts = trimmed.split_whitespace();
         let hash = parts.next()?;
         let file = parts.next()?.trim_start_matches('*');
-        if file == asset_name || file.ends_with(&format!("/{asset_name}")) {
-            if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
-                return Some(hash.to_ascii_lowercase());
-            }
+        if (file == asset_name || file.ends_with(&format!("/{asset_name}")))
+            && hash.len() == 64
+            && hash.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
         }
     }
     None

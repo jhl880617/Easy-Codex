@@ -61,12 +61,12 @@ pub async fn proxy_subpath(
     };
 
     let mut parsed_body = serde_json::from_slice::<Value>(&body_bytes).ok();
-    let mut final_body_bytes = body_bytes.to_vec();
+    let mut final_body_bytes = body_bytes;
     if let Some(ref mut v) = parsed_body
         && expand_our_summaries(v)
         && let Ok(serialized) = serde_json::to_vec(v)
     {
-        final_body_bytes = serialized;
+        final_body_bytes = Bytes::from(serialized);
     }
 
     let session_key = extract_session_key(&incoming_headers, parsed_body.as_ref());
@@ -164,7 +164,7 @@ pub async fn handle_responses_compact_unary(
             "/responses/compact",
             query.as_deref(),
             &incoming_headers,
-            body_bytes.to_vec(),
+            body_bytes,
             None,
             true,
         )
@@ -202,9 +202,11 @@ pub async fn handle_responses_compact_unary(
         || orig_model.eq_ignore_ascii_case(&target_model)
     {
         let out_bytes = if expanded {
-            serde_json::to_vec(&body_json).unwrap_or_else(|_| body_bytes.to_vec())
+            serde_json::to_vec(&body_json)
+                .map(Bytes::from)
+                .unwrap_or(body_bytes)
         } else {
-            body_bytes.to_vec()
+            body_bytes
         };
         return passthrough_raw_path(
             &state,
@@ -586,7 +588,7 @@ pub async fn handle_responses_http(State(state): State<Arc<AppState>>, req: Requ
             method,
             query.as_deref(),
             &incoming_headers,
-            body_bytes.to_vec(),
+            body_bytes,
             None,
         )
         .await;
@@ -648,17 +650,21 @@ pub async fn handle_responses_http(State(state): State<Arc<AppState>>, req: Requ
         }
     }
 
-    // Normal conversation turn: record lightweight in-memory history mirror and forward untouched.
-    if let Some(ref sk) = session_key {
+    // Normal conversation turn: record lightweight in-memory history mirror when plaintext mode/fallback is enabled.
+    if state.config.compact.needs_history_cache()
+        && let Some(ref sk) = session_key
+    {
         let is_delta = compact::has_previous_response_id(&body_json);
         state.history_cache.record_input(sk, &body_json, is_delta);
     }
 
     let outgoing_bytes = if expanded_ours {
-        serde_json::to_vec(&body_json).unwrap_or_else(|_| body_bytes.to_vec())
+        serde_json::to_vec(&body_json)
+            .map(Bytes::from)
+            .unwrap_or(body_bytes)
     } else {
         // Zero-modification byte-identical forwarding to maximize Prompt Cache hit rate.
-        body_bytes.to_vec()
+        body_bytes
     };
 
     passthrough_raw_responses(
@@ -1112,7 +1118,7 @@ async fn passthrough_raw_responses(
     method: axum::http::Method,
     query: Option<&str>,
     incoming_headers: &HeaderMap,
-    body_bytes: Vec<u8>,
+    body_bytes: Bytes,
     selected: Option<&SelectedAccount>,
 ) -> Response {
     passthrough_raw_path(
@@ -1135,7 +1141,7 @@ async fn passthrough_raw_path(
     subpath: &str,
     query: Option<&str>,
     incoming_headers: &HeaderMap,
-    body_bytes: Vec<u8>,
+    body_bytes: Bytes,
     selected: Option<&SelectedAccount>,
     is_compaction: bool,
 ) -> Response {

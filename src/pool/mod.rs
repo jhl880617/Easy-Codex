@@ -3,6 +3,7 @@ pub mod store;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use chrono::Utc;
@@ -17,11 +18,38 @@ use crate::safety::PoolCredentialInjection;
 /// (zero refresh-token contention because official Codex CLI owns its own refresh lifecycle).
 pub const LOCAL_PASSTHROUGH_ID: &str = "__local_codex__";
 
+/// Short TTL for in-memory account metadata cache so cross-process CLI updates
+/// (e.g. `easy-codex account login/remove`) are picked up promptly while avoiding
+/// per-request SQLite reads on the hot path.
+const ACCOUNT_META_CACHE_TTL: Duration = Duration::from_secs(3);
+/// Minimum interval between SQLite timestamp flushes for unchanged sticky bindings.
+const STICKY_PERSIST_INTERVAL_SECS: i64 = 60;
+/// Periodic prune cadence for the in-memory sticky map (avoids O(N) retain on every request).
+const STICKY_PRUNE_EVERY_LOOKUPS: u32 = 64;
+const STICKY_PRUNE_INTERVAL_SECS: i64 = 60;
+/// Minimum interval between SQLite `last_used_at` writes for the same managed account.
+const MANAGED_TOUCH_PERSIST_INTERVAL_SECS: i64 = 30;
+
 #[derive(Debug, Clone)]
 struct StickyBinding {
     account_id: String,
     wrote_native_checkpoint: bool,
     last_seen_ts: i64,
+    last_persisted_ts: i64,
+}
+
+#[derive(Debug)]
+struct StickyState {
+    bindings: HashMap<String, StickyBinding>,
+    lookups_since_prune: u32,
+    last_pruned_ts: i64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedAccountMetas {
+    fetched_at: Instant,
+    store_version: u64,
+    accounts: Vec<AccountMeta>,
 }
 
 #[derive(Debug, Default)]
@@ -48,7 +76,8 @@ pub struct AccountPool {
     store: AccountStore,
     refresher: OAuthRefresher,
     cfg: PoolConfig,
-    sticky: Mutex<HashMap<String, StickyBinding>>,
+    meta_cache: Mutex<Option<CachedAccountMetas>>,
+    sticky: Mutex<StickyState>,
     local_state: Mutex<LocalPassthroughState>,
 }
 
@@ -56,7 +85,8 @@ impl AccountPool {
     pub fn open(cfg: PoolConfig) -> Result<Self> {
         let store = AccountStore::open(&cfg.data_dir)?;
         let ttl = cfg.sticky_session_ttl_secs.max(60) as i64;
-        let min_ts = Utc::now().timestamp() - ttl;
+        let now_ts = Utc::now().timestamp();
+        let min_ts = now_ts - ttl;
         let mut restored = HashMap::new();
         if let Ok(rows) = store.load_session_bindings(min_ts) {
             for (sk, account_id, wrote_native_checkpoint, last_seen_ts) in rows {
@@ -66,6 +96,7 @@ impl AccountPool {
                         account_id,
                         wrote_native_checkpoint,
                         last_seen_ts,
+                        last_persisted_ts: last_seen_ts,
                     },
                 );
             }
@@ -74,7 +105,12 @@ impl AccountPool {
             store,
             refresher: OAuthRefresher::new(),
             cfg,
-            sticky: Mutex::new(restored),
+            meta_cache: Mutex::new(None),
+            sticky: Mutex::new(StickyState {
+                bindings: restored,
+                lookups_since_prune: 0,
+                last_pruned_ts: now_ts,
+            }),
             local_state: Mutex::new(LocalPassthroughState::default()),
         })
     }
@@ -85,6 +121,46 @@ impl AccountPool {
 
     pub fn refresher(&self) -> &OAuthRefresher {
         &self.refresher
+    }
+
+    fn cached_account_metas(&self) -> Result<Vec<AccountMeta>> {
+        let version = self.store.accounts_version();
+        if let Ok(guard) = self.meta_cache.lock()
+            && let Some(cached) = guard.as_ref()
+            && cached.store_version == version
+            && cached.fetched_at.elapsed() < ACCOUNT_META_CACHE_TTL
+        {
+            return Ok(cached.accounts.clone());
+        }
+
+        let accounts = self.store.list_account_metas()?;
+        let new_version = self.store.accounts_version();
+        if let Ok(mut guard) = self.meta_cache.lock() {
+            *guard = Some(CachedAccountMetas {
+                fetched_at: Instant::now(),
+                store_version: new_version,
+                accounts: accounts.clone(),
+            });
+        }
+        Ok(accounts)
+    }
+
+    fn record_managed_last_used(&self, account_id: &str, now_ts: i64) {
+        let mut should_persist = true;
+        if let Ok(mut guard) = self.meta_cache.lock()
+            && let Some(cached) = guard.as_mut()
+            && let Some(acc) = cached.accounts.iter_mut().find(|a| a.id == account_id)
+        {
+            if let Some(prev) = acc.last_used_at
+                && now_ts - prev < MANAGED_TOUCH_PERSIST_INTERVAL_SECS
+            {
+                should_persist = false;
+            }
+            acc.last_used_at = Some(now_ts);
+        }
+        if should_persist {
+            let _ = self.store.touch_last_used(account_id);
+        }
     }
 
     /// Select an account for a request.
@@ -100,7 +176,7 @@ impl AccountPool {
         has_native_checkpoint: bool,
         client_has_auth: bool,
     ) -> Result<Option<SelectedAccount>> {
-        let accounts = self.store.list_account_metas()?;
+        let accounts = self.cached_account_metas()?;
         if accounts.is_empty() {
             return match self.cfg.mode {
                 PoolMode::PassthroughIfEmpty => Ok(None),
@@ -188,7 +264,7 @@ impl AccountPool {
             .ensure_fresh(&self.store, &self.cfg, client, &chosen_id)
             .await?;
 
-        let _ = self.store.touch_last_used(&fresh.id);
+        self.record_managed_last_used(&fresh.id, now_ts);
         if let Some(key) = session_key {
             self.bind_sticky(key, &fresh.id, has_native_checkpoint);
         }
@@ -314,9 +390,22 @@ impl AccountPool {
         let ttl = self.cfg.sticky_session_ttl_secs.max(60) as i64;
         let now_ts = Utc::now().timestamp();
         let min_ts = now_ts - ttl;
-        let mut map = self.sticky.lock().ok()?;
-        map.retain(|_, v| v.wrote_native_checkpoint || v.last_seen_ts >= min_ts);
-        if let Some(entry) = map.get_mut(key) {
+        let mut state = self.sticky.lock().ok()?;
+        state.lookups_since_prune = state.lookups_since_prune.saturating_add(1);
+        if state.lookups_since_prune >= STICKY_PRUNE_EVERY_LOOKUPS
+            || now_ts - state.last_pruned_ts >= STICKY_PRUNE_INTERVAL_SECS
+        {
+            state
+                .bindings
+                .retain(|_, v| v.wrote_native_checkpoint || v.last_seen_ts >= min_ts);
+            state.lookups_since_prune = 0;
+            state.last_pruned_ts = now_ts;
+        }
+        if let Some(entry) = state.bindings.get_mut(key) {
+            if !entry.wrote_native_checkpoint && entry.last_seen_ts < min_ts {
+                state.bindings.remove(key);
+                return None;
+            }
             entry.last_seen_ts = now_ts;
             return Some(entry.clone());
         }
@@ -325,30 +414,57 @@ impl AccountPool {
 
     fn bind_sticky(&self, key: &str, account_id: &str, wrote_checkpoint: bool) {
         let now_ts = Utc::now().timestamp();
-        let final_cp = {
-            let Ok(mut map) = self.sticky.lock() else {
+        let persist_cp = {
+            let Ok(mut state) = self.sticky.lock() else {
                 return;
             };
-            let entry = map
-                .entry(key.to_string())
-                .or_insert_with(|| StickyBinding {
-                    account_id: account_id.to_string(),
-                    wrote_native_checkpoint: wrote_checkpoint,
-                    last_seen_ts: now_ts,
-                });
-            if entry.account_id != account_id {
-                entry.account_id = account_id.to_string();
-                entry.wrote_native_checkpoint = wrote_checkpoint;
-            } else if wrote_checkpoint {
-                entry.wrote_native_checkpoint = true;
-            }
-            entry.last_seen_ts = now_ts;
-            entry.wrote_native_checkpoint
+            let mut needs_persist = false;
+            let final_cp = match state.bindings.get_mut(key) {
+                None => {
+                    needs_persist = true;
+                    state.bindings.insert(
+                        key.to_string(),
+                        StickyBinding {
+                            account_id: account_id.to_string(),
+                            wrote_native_checkpoint: wrote_checkpoint,
+                            last_seen_ts: now_ts,
+                            last_persisted_ts: now_ts,
+                        },
+                    );
+                    wrote_checkpoint
+                }
+                Some(entry) => {
+                    if entry.account_id != account_id {
+                        entry.account_id = account_id.to_string();
+                        entry.wrote_native_checkpoint = wrote_checkpoint;
+                        needs_persist = true;
+                    } else if wrote_checkpoint && !entry.wrote_native_checkpoint {
+                        entry.wrote_native_checkpoint = true;
+                        needs_persist = true;
+                    } else if now_ts - entry.last_persisted_ts >= STICKY_PERSIST_INTERVAL_SECS {
+                        needs_persist = true;
+                    }
+                    entry.last_seen_ts = now_ts;
+                    if needs_persist {
+                        entry.last_persisted_ts = now_ts;
+                    }
+                    entry.wrote_native_checkpoint
+                }
+            };
+            needs_persist.then_some(final_cp)
         };
-        let _ = self
-            .store
-            .upsert_session_binding(key, account_id, final_cp, now_ts);
+        if let Some(final_cp) = persist_cp {
+            let _ = self
+                .store
+                .upsert_session_binding(key, account_id, final_cp, now_ts);
+        }
     }
+}
+
+fn bail_msg() -> anyhow::Error {
+    anyhow::anyhow!(
+        "no active accounts available in pool (all cooling down, disabled, or need reauth)"
+    )
 }
 
 #[cfg(test)]
@@ -362,8 +478,10 @@ mod tests {
             "easy-codex-sticky-test-{}",
             uuid::Uuid::new_v4().simple()
         ));
-        let mut cfg = PoolConfig::default();
-        cfg.data_dir = tmp.clone();
+        let cfg = PoolConfig {
+            data_dir: tmp.clone(),
+            ..Default::default()
+        };
 
         {
             let pool = AccountPool::open(cfg.clone()).unwrap();
@@ -398,9 +516,11 @@ mod tests {
             "easy-codex-pool-ttl-test-{}",
             uuid::Uuid::new_v4().simple()
         ));
-        let mut cfg = PoolConfig::default();
-        cfg.data_dir = tmp.clone();
-        cfg.sticky_session_ttl_secs = 60;
+        let cfg = PoolConfig {
+            data_dir: tmp.clone(),
+            sticky_session_ttl_secs: 60,
+            ..Default::default()
+        };
 
         let store = AccountStore::open(&tmp).expect("open store");
         let stale_ts = Utc::now().timestamp() - 48 * 3600; // 48 hours ago (> 24h / > 60s TTL)
@@ -425,10 +545,40 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
-}
 
-fn bail_msg() -> anyhow::Error {
-    anyhow::anyhow!(
-        "no active accounts available in pool (all cooling down, disabled, or need reauth)"
-    )
+    #[test]
+    fn account_meta_cache_invalidates_immediately_on_store_write() {
+        let tmp = std::env::temp_dir().join(format!(
+            "easy-codex-meta-cache-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let cfg = PoolConfig {
+            data_dir: tmp.clone(),
+            ..Default::default()
+        };
+
+        let pool = AccountPool::open(cfg).expect("open pool");
+        assert!(pool.cached_account_metas().unwrap().is_empty());
+
+        pool.store()
+            .upsert_account(NewAccountInput {
+                label: "acc1".into(),
+                email: Some("acc1@example.com".into()),
+                chatgpt_account_id: Some("acct_1".into()),
+                access_token: "tok_1".into(),
+                refresh_token: None,
+                id_token: None,
+                expires_at: Some(Utc::now().timestamp() + 3600),
+            })
+            .unwrap();
+
+        let metas = pool.cached_account_metas().unwrap();
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].label, "acc1");
+
+        pool.store().remove_account("acc1").unwrap();
+        assert!(pool.cached_account_metas().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

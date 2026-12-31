@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
     pub server: ServerConfig,
@@ -12,16 +12,6 @@ pub struct AppConfig {
     pub compact: CompactConfig,
     #[serde(default)]
     pub pool: PoolConfig,
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            server: ServerConfig::default(),
-            compact: CompactConfig::default(),
-            pool: PoolConfig::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +73,14 @@ pub struct CompactConfig {
     pub circuit_breaker_failures: u32,
     #[serde(default = "default_circuit_breaker_cooldown_secs")]
     pub circuit_breaker_cooldown_secs: u64,
+}
+
+impl CompactConfig {
+    /// Whether the in-memory session history mirror is needed for plaintext compaction or fallback.
+    pub fn needs_history_cache(&self) -> bool {
+        self.enabled
+            && (self.mode == CompactMode::Plaintext || self.fallback == CompactFallback::Plaintext)
+    }
 }
 
 impl Default for CompactConfig {

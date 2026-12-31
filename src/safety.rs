@@ -251,19 +251,18 @@ pub fn extract_session_key(headers: &HeaderMap, body: Option<&Value>) -> Option<
         {
             return Some(s.to_string());
         }
-        if let Some(cm) = b.get("client_metadata").and_then(Value::as_object) {
-            if let Some(meta) = cm.get("x-codex-turn-metadata").and_then(Value::as_str)
-                && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(meta)
-            {
-                for field in ["session_id", "conversation_id", "thread_id"] {
-                    if let Some(s) = map
-                        .get(field)
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        return Some(s.to_string());
-                    }
+        if let Some(cm) = b.get("client_metadata").and_then(Value::as_object)
+            && let Some(meta) = cm.get("x-codex-turn-metadata").and_then(Value::as_str)
+            && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(meta)
+        {
+            for field in ["session_id", "conversation_id", "thread_id"] {
+                if let Some(s) = map
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(s.to_string());
                 }
             }
         }

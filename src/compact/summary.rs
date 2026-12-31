@@ -53,18 +53,17 @@ pub fn expand_our_summaries(body: &mut Value) -> bool {
     let mut new_items = Vec::with_capacity(items.len());
     for item in items.drain(..) {
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-        if item_type == "compaction" || item_type == "compaction_summary" {
-            if let Some(enc) = item.get("encrypted_content").and_then(Value::as_str)
-                && let Some(decoded) = decode_our_summary(enc)
-            {
-                changed = true;
-                if let Ok(summary) = decoded {
-                    new_items.push(make_user_message(&format!(
-                        "{CODEX_SUMMARY_PREFIX}\n{summary}"
-                    )));
-                }
-                continue;
+        if (item_type == "compaction" || item_type == "compaction_summary")
+            && let Some(enc) = item.get("encrypted_content").and_then(Value::as_str)
+            && let Some(decoded) = decode_our_summary(enc)
+        {
+            changed = true;
+            if let Ok(summary) = decoded {
+                new_items.push(make_user_message(&format!(
+                    "{CODEX_SUMMARY_PREFIX}\n{summary}"
+                )));
             }
+            continue;
         }
         new_items.push(item);
     }
@@ -107,15 +106,14 @@ pub fn build_plaintext_compact_request(
     };
 
     // If this was a WS delta with previous_response_id, prepend cached session history.
-    if had_prev_id {
-        if let Some(hist) = fallback_history
-            && !hist.is_empty()
-        {
-            let mut combined = Vec::with_capacity(hist.len() + raw_items.len());
-            combined.extend_from_slice(hist);
-            combined.extend(raw_items);
-            raw_items = combined;
-        }
+    if had_prev_id
+        && let Some(hist) = fallback_history
+        && !hist.is_empty()
+    {
+        let mut combined = Vec::with_capacity(hist.len() + raw_items.len());
+        combined.extend_from_slice(hist);
+        combined.extend(raw_items);
+        raw_items = combined;
     }
 
     let mut out_items = Vec::with_capacity(raw_items.len() + 1);

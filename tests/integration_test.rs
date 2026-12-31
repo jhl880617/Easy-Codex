@@ -663,11 +663,13 @@ async fn test_unary_responses_compact_rewrite_and_plaintext_fallback() {
         body_ok["output"][0]["encrypted_content"].as_str(),
         Some("native_unary_sealed_by_gpt-6-luna")
     );
-    let rec = mock_ok.requests.lock().unwrap();
-    assert_eq!(
-        rec[0].headers.get("x-codex-routing-hint").unwrap(),
-        "model=gpt-6-luna;tier=priority"
-    );
+    {
+        let rec = mock_ok.requests.lock().unwrap();
+        assert_eq!(
+            rec[0].headers.get("x-codex-routing-hint").unwrap(),
+            "model=gpt-6-luna;tier=priority"
+        );
+    }
 
     // 2) Native unary failure falls back to luna plaintext summary (never burns main model).
     let mock_fail = MockUpstreamState {
@@ -986,8 +988,10 @@ async fn test_cross_process_concurrent_oauth_refresh_hits_upstream_only_once() {
 
 #[tokio::test]
 async fn test_http_200_empty_or_incomplete_compaction_triggers_plaintext_fallback() {
-    let mut mock = MockUpstreamState::default();
-    mock.return_empty_200_on_native_luna = true;
+    let mock = MockUpstreamState {
+        return_empty_200_on_native_luna: true,
+        ..Default::default()
+    };
     let upstream = start_mock_upstream(mock.clone()).await;
 
     let mut cfg = AppConfig::default();
@@ -1105,8 +1109,10 @@ async fn test_healthz_redacts_proxy_credentials() {
 
 #[tokio::test]
 async fn test_oversized_compaction_response_aborts_and_falls_back() {
-    let mut mock = MockUpstreamState::default();
-    mock.return_oversized_on_native_luna = true;
+    let mock = MockUpstreamState {
+        return_oversized_on_native_luna: true,
+        ..Default::default()
+    };
     let upstream = start_mock_upstream(mock).await;
 
     let mut cfg = AppConfig::default();

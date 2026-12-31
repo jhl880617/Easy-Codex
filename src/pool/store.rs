@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
@@ -25,7 +26,7 @@ impl AccountStatus {
         }
     }
 
-    pub fn from_str(s: &str) -> Self {
+    pub fn parse_db_str(s: &str) -> Self {
         match s {
             "active" => AccountStatus::Active,
             "cooldown" => AccountStatus::Cooldown,
@@ -106,6 +107,7 @@ pub struct AccountStore {
     conn: Mutex<Connection>,
     secrets: SecretBox,
     data_dir: PathBuf,
+    accounts_version: AtomicU64,
 }
 
 impl AccountStore {
@@ -163,7 +165,18 @@ impl AccountStore {
             conn: Mutex::new(conn),
             secrets,
             data_dir: data_dir.to_path_buf(),
+            accounts_version: AtomicU64::new(0),
         })
+    }
+
+    /// Monotonic in-process mutation counter for the `accounts` table, used by
+    /// `AccountPool` to immediately invalidate its short-TTL metadata cache on writes.
+    pub fn accounts_version(&self) -> u64 {
+        self.accounts_version.load(Ordering::Acquire)
+    }
+
+    fn bump_accounts_version(&self) {
+        self.accounts_version.fetch_add(1, Ordering::Release);
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -235,6 +248,7 @@ impl AccountStore {
         )?;
 
         drop(conn);
+        self.bump_accounts_version();
         self.get_account(&id)?
             .ok_or_else(|| anyhow!("failed to reload saved account"))
     }
@@ -313,7 +327,7 @@ impl AccountStore {
                 refresh_token,
                 id_token,
                 expires_at,
-                status: AccountStatus::from_str(&status),
+                status: AccountStatus::parse_db_str(&status),
                 cooldown_until,
                 refresh_retry_after,
                 refresh_fail_count,
@@ -346,7 +360,7 @@ impl AccountStore {
                 chatgpt_account_id: row.get(3)?,
                 installation_id: row.get(4)?,
                 expires_at: row.get(5)?,
-                status: AccountStatus::from_str(&status),
+                status: AccountStatus::parse_db_str(&status),
                 cooldown_until: row.get(7)?,
                 refresh_retry_after: row.get(8)?,
                 refresh_fail_count: row.get(9)?,
@@ -454,7 +468,7 @@ impl AccountStore {
             refresh_token,
             id_token,
             expires_at,
-            status: AccountStatus::from_str(&status),
+            status: AccountStatus::parse_db_str(&status),
             cooldown_until,
             refresh_retry_after,
             refresh_fail_count,
@@ -498,6 +512,7 @@ impl AccountStore {
             ",
             params![id, access_enc, refresh_enc, id_enc, expires_at],
         )?;
+        self.bump_accounts_version();
         Ok(())
     }
 
@@ -513,6 +528,7 @@ impl AccountStore {
             ",
             params![id, until_ts, reason],
         )?;
+        self.bump_accounts_version();
         Ok(())
     }
 
@@ -525,6 +541,7 @@ impl AccountStore {
             ",
             params![id],
         )?;
+        self.bump_accounts_version();
         Ok(())
     }
 
@@ -539,6 +556,7 @@ impl AccountStore {
             ",
             params![id, reason],
         )?;
+        self.bump_accounts_version();
         Ok(())
     }
 
@@ -560,6 +578,7 @@ impl AccountStore {
             ",
             params![id, fail_count, retry_after_ts, reason],
         )?;
+        self.bump_accounts_version();
         Ok(())
     }
 
@@ -580,6 +599,9 @@ impl AccountStore {
             "UPDATE accounts SET status = ?2, cooldown_until = NULL WHERE id = ?1 OR label = ?1",
             params![id_or_label, new_status],
         )?;
+        if rows > 0 {
+            self.bump_accounts_version();
+        }
         Ok(rows > 0)
     }
 
@@ -589,6 +611,9 @@ impl AccountStore {
             "DELETE FROM accounts WHERE id = ?1 OR label = ?1",
             params![id_or_label],
         )?;
+        if rows > 0 {
+            self.bump_accounts_version();
+        }
         Ok(rows > 0)
     }
 

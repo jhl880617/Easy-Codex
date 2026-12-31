@@ -869,14 +869,14 @@ pub fn update_toml_section_key(
             out.push(line.to_string());
             continue;
         }
-        if in_section && !trimmed.starts_with('#') {
-            if let Some((k, _)) = trimmed.split_once('=')
-                && k.trim() == key
-            {
-                out.push(format!("{key} = {raw_value}"));
-                replaced = true;
-                continue;
-            }
+        if in_section
+            && !trimmed.starts_with('#')
+            && let Some((k, _)) = trimmed.split_once('=')
+            && k.trim() == key
+        {
+            out.push(format!("{key} = {raw_value}"));
+            replaced = true;
+            continue;
         }
         out.push(line.to_string());
     }
@@ -965,17 +965,17 @@ fn apply_codex_attach_transform(existing: &str, managed_line: &str) -> String {
             }
             continue;
         }
-        if in_top_level && !trimmed.starts_with('#') {
-            if let Some((k, _)) = trimmed.split_once('=')
-                && k.trim() == "openai_base_url"
-            {
-                lines.push(format!("{CODEX_BACKUP_PREFIX}{line}"));
-                if !inserted {
-                    lines.push(managed_line.to_string());
-                    inserted = true;
-                }
-                continue;
+        if in_top_level
+            && !trimmed.starts_with('#')
+            && let Some((k, _)) = trimmed.split_once('=')
+            && k.trim() == "openai_base_url"
+        {
+            lines.push(format!("{CODEX_BACKUP_PREFIX}{line}"));
+            if !inserted {
+                lines.push(managed_line.to_string());
+                inserted = true;
             }
+            continue;
         }
         lines.push(line.to_string());
     }

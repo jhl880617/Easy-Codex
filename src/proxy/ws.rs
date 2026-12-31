@@ -20,12 +20,12 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, client_async};
 use url::Url;
 
-use crate::compact::{self, CompactionPlan, summary::expand_our_summaries};
-use crate::config::CompactFallback;
+use crate::compact::{self, CompactionKind, CompactionPlan, summary::expand_our_summaries};
+use crate::config::{CompactConfig, CompactFallback};
 use crate::net;
 use crate::pool::SelectedAccount;
 use crate::proxy::AppState;
-use crate::proxy::http::{execute_compaction_over_http, json_error};
+use crate::proxy::http::{ExecutedCompaction, execute_compaction_over_http, json_error};
 use crate::safety::{build_upstream_ws_headers, extract_session_key, redact_id, redact_url};
 
 type UpstreamStream = tokio_rustls::client::TlsStream<TcpStream>;
@@ -156,6 +156,77 @@ pub async fn handle_responses_ws(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WsCompactionDecision {
+    SideChannel {
+        kind: CompactionKind,
+        plan: CompactionPlan,
+    },
+    FallbackToOriginalWs,
+    Reject {
+        message: &'static str,
+        warn_log: Option<&'static str>,
+    },
+}
+
+fn decide_ws_compaction(
+    cfg: &CompactConfig,
+    kind: CompactionKind,
+    plan: CompactionPlan,
+    is_delta: bool,
+    has_cached_history: bool,
+) -> WsCompactionDecision {
+    if !is_delta {
+        return WsCompactionDecision::SideChannel { kind, plan };
+    }
+
+    // Per CodexPlusPlus #3142: WS delta frames with `previous_response_id`
+    // only carry incremental items and cannot be rewritten natively on a new HTTP turn.
+    match plan {
+        CompactionPlan::NativeRewrite => match cfg.fallback {
+            CompactFallback::Plaintext => {
+                if has_cached_history {
+                    WsCompactionDecision::SideChannel {
+                        kind,
+                        plan: CompactionPlan::PlaintextSummary,
+                    }
+                } else {
+                    WsCompactionDecision::Reject {
+                        message: "WS delta compaction with previous_response_id has no cached session history (e.g. after service restart); blocked instead of spending main-model quota (compact.fallback = plaintext). Send a normal turn first or switch fallback to original_model.",
+                        warn_log: Some(
+                            "blocked WS delta compaction without cached history to prevent unintended main-model spend (fallback=plaintext)",
+                        ),
+                    }
+                }
+            }
+            CompactFallback::OriginalModel => WsCompactionDecision::FallbackToOriginalWs,
+            CompactFallback::Error => WsCompactionDecision::Reject {
+                message: "WS delta compaction with previous_response_id cannot rewrite model natively (compact.fallback = error)",
+                warn_log: None,
+            },
+        },
+        CompactionPlan::PlaintextSummary => {
+            if has_cached_history {
+                WsCompactionDecision::SideChannel { kind, plan }
+            } else {
+                WsCompactionDecision::Reject {
+                    message: "WS delta plaintext compaction requires cached session history (e.g. after service restart); blocked to avoid summarizing missing context.",
+                    warn_log: Some(
+                        "blocked WS delta plaintext compaction without cached session history",
+                    ),
+                }
+            }
+        }
+        CompactionPlan::Passthrough => WsCompactionDecision::FallbackToOriginalWs,
+    }
+}
+
+struct WsCompactionResult {
+    session_key: Option<String>,
+    selected_account_id: Option<String>,
+    outcome: anyhow::Result<ExecutedCompaction>,
+}
+
 async fn bridge_ws(
     state: Arc<AppState>,
     client_ws: WebSocket,
@@ -167,9 +238,55 @@ async fn bridge_ws(
 ) -> Result<()> {
     let (mut client_tx, mut client_rx) = client_ws.split();
     let (mut up_tx, mut up_rx) = upstream_ws.split();
+    let (compact_tx, mut compact_rx) = tokio::sync::mpsc::channel::<WsCompactionResult>(4);
+    // Dropping JoinSet on connection teardown automatically aborts any in-flight compaction tasks.
+    let mut compact_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
 
     loop {
         tokio::select! {
+            Some(res) = compact_rx.recv() => {
+                while compact_tasks.try_join_next().is_some() {}
+                match res.outcome {
+                    Ok(exec) if exec.status.is_success() && !exec.ws_events.is_empty() => {
+                        if exec.wrote_native_checkpoint
+                            && let Some(ref acc_id) = res.selected_account_id
+                        {
+                            state.pool.mark_session_native_checkpoint(
+                                res.session_key.as_deref(),
+                                acc_id,
+                            );
+                        }
+                        for ev in exec.ws_events {
+                            client_tx
+                                .send(AxumMsg::Text(ev.to_string().into()))
+                                .await?;
+                        }
+                    }
+                    Ok(exec) => {
+                        let msg = format!(
+                            "compaction failed (HTTP {}, strategy={})",
+                            exec.status.as_u16(),
+                            exec.strategy
+                        );
+                        let err_ev = json!({
+                            "type": "error",
+                            "error": {"message": msg}
+                        });
+                        client_tx
+                            .send(AxumMsg::Text(err_ev.to_string().into()))
+                            .await?;
+                    }
+                    Err(e) => {
+                        let err_ev = json!({
+                            "type": "error",
+                            "error": {"message": e.to_string()}
+                        });
+                        client_tx
+                            .send(AxumMsg::Text(err_ev.to_string().into()))
+                            .await?;
+                    }
+                }
+            }
             client_msg = client_rx.next() => {
                 let Some(msg_res) = client_msg else {
                     let _ = up_tx.send(TungMsg::Close(None)).await;
@@ -189,164 +306,92 @@ async fn bridge_ws(
 
                                 // Intercept compaction frames cleanly via side-channel HTTP POST
                                 // so `X-Codex-Routing-Hint` & `X-Codex-Turn-Metadata` always match `model`!
-                                if let Some((kind, mut plan)) = compact::plan_compaction(&state.config.compact, &frame)
+                                if let Some((kind, plan)) = compact::plan_compaction(&state.config.compact, &frame)
                                     && plan != CompactionPlan::Passthrough
                                 {
                                     let is_delta = compact::has_previous_response_id(&frame);
-                                    let mut should_sidechannel = true;
-
-                                    if is_delta {
-                                        // Per CodexPlusPlus #3142: WS delta frames with `previous_response_id`
-                                        // only carry incremental items. Cannot rewrite natively on a new HTTP turn.
-                                        let has_cached_history = session_key
+                                    let has_cached_history = is_delta
+                                        && session_key
                                             .as_deref()
                                             .and_then(|sk| state.history_cache.snapshot(sk))
                                             .is_some_and(|h| !h.is_empty());
-                                        match plan {
-                                            CompactionPlan::NativeRewrite => {
-                                                match state.config.compact.fallback {
-                                                    CompactFallback::Plaintext => {
-                                                        // Use our in-memory session history cache + `gpt-6-luna` plaintext!
-                                                        if has_cached_history {
-                                                            plan = CompactionPlan::PlaintextSummary;
-                                                        } else {
-                                                            // NEVER silently forward to the main model when fallback = plaintext.
-                                                            state
-                                                                .metrics
-                                                                .compact_errors
-                                                                .fetch_add(1, Ordering::Relaxed);
-                                                            tracing::warn!(
-                                                                session = %session_key.as_deref().map(redact_id).unwrap_or_else(|| "-".into()),
-                                                                "blocked WS delta compaction without cached history to prevent unintended main-model spend (fallback=plaintext)"
-                                                            );
-                                                            let err_ev = json!({
-                                                                "type": "error",
-                                                                "error": {
-                                                                    "message": "WS delta compaction with previous_response_id has no cached session history (e.g. after service restart); blocked instead of spending main-model quota (compact.fallback = plaintext). Send a normal turn first or switch fallback to original_model."
-                                                                }
-                                                            });
-                                                            client_tx
-                                                                .send(AxumMsg::Text(err_ev.to_string().into()))
-                                                                .await?;
-                                                            continue;
-                                                        }
-                                                    }
-                                                    CompactFallback::OriginalModel => {
-                                                        // Explicitly configured to fall back to the original main model on existing WS.
-                                                        state
-                                                            .metrics
-                                                            .compact_fallback_original
-                                                            .fetch_add(1, Ordering::Relaxed);
-                                                        should_sidechannel = false;
-                                                    }
-                                                    CompactFallback::Error => {
-                                                        state
-                                                            .metrics
-                                                            .compact_errors
-                                                            .fetch_add(1, Ordering::Relaxed);
-                                                        let err_ev = json!({
-                                                            "type": "error",
-                                                            "error": {
-                                                                "message": "WS delta compaction with previous_response_id cannot rewrite model natively (compact.fallback = error)"
-                                                            }
-                                                        });
-                                                        client_tx
-                                                            .send(AxumMsg::Text(err_ev.to_string().into()))
-                                                            .await?;
-                                                        continue;
-                                                    }
-                                                }
-                                            }
-                                            CompactionPlan::PlaintextSummary => {
-                                                if !has_cached_history {
-                                                    state
-                                                        .metrics
-                                                        .compact_errors
-                                                        .fetch_add(1, Ordering::Relaxed);
-                                                    tracing::warn!(
-                                                        session = %session_key.as_deref().map(redact_id).unwrap_or_else(|| "-".into()),
-                                                        "blocked WS delta plaintext compaction without cached session history"
-                                                    );
-                                                    let err_ev = json!({
-                                                        "type": "error",
-                                                        "error": {
-                                                            "message": "WS delta plaintext compaction requires cached session history (e.g. after service restart); blocked to avoid summarizing missing context."
-                                                        }
-                                                    });
-                                                    client_tx
-                                                        .send(AxumMsg::Text(err_ev.to_string().into()))
-                                                        .await?;
-                                                    continue;
-                                                }
-                                            }
-                                            CompactionPlan::Passthrough => {}
-                                        }
-                                    }
 
-                                    if should_sidechannel {
-                                        // Strip WS envelope `"type": "response.create"` for HTTP POST /responses.
-                                        let mut http_body = frame.clone();
-                                        if let Some(obj) = http_body.as_object_mut() {
-                                            obj.remove("type");
-                                            obj.insert("stream".to_string(), Value::Bool(true));
+                                    match decide_ws_compaction(
+                                        &state.config.compact,
+                                        kind,
+                                        plan,
+                                        is_delta,
+                                        has_cached_history,
+                                    ) {
+                                        WsCompactionDecision::SideChannel { kind, plan } => {
+                                            // Strip WS envelope `"type": "response.create"` for HTTP POST /responses.
+                                            let mut http_body = frame.clone();
+                                            if let Some(obj) = http_body.as_object_mut() {
+                                                obj.remove("type");
+                                                obj.insert("stream".to_string(), Value::Bool(true));
+                                            }
+                                            let task_state = state.clone();
+                                            let task_headers = incoming_headers.clone();
+                                            let task_selected = selected.clone();
+                                            let task_sk = session_key.clone();
+                                            let task_query = query.clone();
+                                            let task_tx = compact_tx.clone();
+                                            compact_tasks.spawn(async move {
+                                                let outcome = execute_compaction_over_http(
+                                                    &task_state,
+                                                    &task_headers,
+                                                    &http_body,
+                                                    kind,
+                                                    plan,
+                                                    task_selected.as_ref(),
+                                                    task_sk.as_deref(),
+                                                    task_query.as_deref(),
+                                                )
+                                                .await;
+                                                let _ = task_tx
+                                                    .send(WsCompactionResult {
+                                                        session_key: task_sk,
+                                                        selected_account_id: task_selected
+                                                            .map(|s| s.account_id),
+                                                        outcome,
+                                                    })
+                                                    .await;
+                                            });
+                                            continue;
                                         }
-                                        match execute_compaction_over_http(
-                                            &state,
-                                            &incoming_headers,
-                                            &http_body,
-                                            kind,
-                                            plan,
-                                            selected.as_ref(),
-                                            session_key.as_deref(),
-                                            query.as_deref(),
-                                        ).await {
-                                            Ok(exec) if exec.status.is_success() && !exec.ws_events.is_empty() => {
-                                                if exec.wrote_native_checkpoint
-                                                    && let Some(ref sel) = selected
-                                                {
-                                                    state.pool.mark_session_native_checkpoint(
-                                                        session_key.as_deref(),
-                                                        &sel.account_id,
-                                                    );
-                                                }
-                                                for ev in exec.ws_events {
-                                                    client_tx
-                                                        .send(AxumMsg::Text(ev.to_string().into()))
-                                                        .await?;
-                                                }
-                                                continue;
-                                            }
-                                            Ok(exec) => {
-                                                let msg = format!(
-                                                    "compaction failed (HTTP {}, strategy={})",
-                                                    exec.status.as_u16(),
-                                                    exec.strategy
+                                        WsCompactionDecision::FallbackToOriginalWs => {
+                                            state
+                                                .metrics
+                                                .compact_fallback_original
+                                                .fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        WsCompactionDecision::Reject { message, warn_log } => {
+                                            state
+                                                .metrics
+                                                .compact_errors
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            if let Some(warn_msg) = warn_log {
+                                                tracing::warn!(
+                                                    session = %session_key.as_deref().map(redact_id).unwrap_or_else(|| "-".into()),
+                                                    "{warn_msg}"
                                                 );
-                                                let err_ev = json!({
-                                                    "type": "error",
-                                                    "error": {"message": msg}
-                                                });
-                                                client_tx
-                                                    .send(AxumMsg::Text(err_ev.to_string().into()))
-                                                    .await?;
-                                                continue;
                                             }
-                                            Err(e) => {
-                                                let err_ev = json!({
-                                                    "type": "error",
-                                                    "error": {"message": e.to_string()}
-                                                });
-                                                client_tx
-                                                    .send(AxumMsg::Text(err_ev.to_string().into()))
-                                                    .await?;
-                                                continue;
-                                            }
+                                            let err_ev = json!({
+                                                "type": "error",
+                                                "error": { "message": message }
+                                            });
+                                            client_tx
+                                                .send(AxumMsg::Text(err_ev.to_string().into()))
+                                                .await?;
+                                            continue;
                                         }
                                     }
                                 }
 
-                                // Non-compaction turn: cache lightweight in-memory history for WS delta fallback.
-                                if let Some(ref sk) = session_key {
+                                // Non-compaction turn: cache lightweight in-memory history when plaintext mode/fallback is enabled.
+                                if state.config.compact.needs_history_cache()
+                                    && let Some(ref sk) = session_key
+                                {
                                     let is_delta = compact::has_previous_response_id(&frame);
                                     state.history_cache.record_input(sk, &frame, is_delta);
                                 }
@@ -432,6 +477,7 @@ fn observe_upstream_ws_event(
     }
 
     if ev_type == "response.completed"
+        && state.config.compact.needs_history_cache()
         && let Some(sk) = session_key
         && let Some(output) = ev.pointer("/response/output").and_then(Value::as_array)
     {
@@ -599,3 +645,115 @@ async fn connect_via_http_proxy(
 // Unused import guard for MaybeTlsStream if needed in future.
 #[allow(dead_code)]
 fn _keep_type_marker(_: Option<MaybeTlsStream<TcpStream>>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ws_compaction_decision_non_delta_uses_sidechannel() {
+        let cfg = CompactConfig::default();
+        assert_eq!(
+            decide_ws_compaction(
+                &cfg,
+                CompactionKind::RemoteV2,
+                CompactionPlan::NativeRewrite,
+                false,
+                false
+            ),
+            WsCompactionDecision::SideChannel {
+                kind: CompactionKind::RemoteV2,
+                plan: CompactionPlan::NativeRewrite,
+            }
+        );
+    }
+
+    #[test]
+    fn ws_compaction_decision_delta_native_respects_fallback_and_cache() {
+        let mut cfg = CompactConfig {
+            fallback: CompactFallback::Plaintext,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_ws_compaction(
+                &cfg,
+                CompactionKind::RemoteV2,
+                CompactionPlan::NativeRewrite,
+                true,
+                true
+            ),
+            WsCompactionDecision::SideChannel {
+                kind: CompactionKind::RemoteV2,
+                plan: CompactionPlan::PlaintextSummary,
+            }
+        );
+        assert!(matches!(
+            decide_ws_compaction(
+                &cfg,
+                CompactionKind::RemoteV2,
+                CompactionPlan::NativeRewrite,
+                true,
+                false
+            ),
+            WsCompactionDecision::Reject {
+                warn_log: Some(_),
+                ..
+            }
+        ));
+
+        cfg.fallback = CompactFallback::OriginalModel;
+        assert_eq!(
+            decide_ws_compaction(
+                &cfg,
+                CompactionKind::RemoteV2,
+                CompactionPlan::NativeRewrite,
+                true,
+                false
+            ),
+            WsCompactionDecision::FallbackToOriginalWs
+        );
+
+        cfg.fallback = CompactFallback::Error;
+        assert!(matches!(
+            decide_ws_compaction(
+                &cfg,
+                CompactionKind::RemoteV2,
+                CompactionPlan::NativeRewrite,
+                true,
+                true
+            ),
+            WsCompactionDecision::Reject { warn_log: None, .. }
+        ));
+    }
+
+    #[test]
+    fn ws_compaction_decision_delta_plaintext_requires_cache() {
+        let cfg = CompactConfig::default();
+        assert_eq!(
+            decide_ws_compaction(
+                &cfg,
+                CompactionKind::Inline,
+                CompactionPlan::PlaintextSummary,
+                true,
+                true
+            ),
+            WsCompactionDecision::SideChannel {
+                kind: CompactionKind::Inline,
+                plan: CompactionPlan::PlaintextSummary,
+            }
+        );
+        assert!(matches!(
+            decide_ws_compaction(
+                &cfg,
+                CompactionKind::Inline,
+                CompactionPlan::PlaintextSummary,
+                true,
+                false
+            ),
+            WsCompactionDecision::Reject {
+                warn_log: Some(_),
+                ..
+            }
+        ));
+    }
+}

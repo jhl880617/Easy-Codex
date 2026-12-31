@@ -384,6 +384,12 @@ pub struct OAuthRefresher {
     locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
 }
 
+impl Default for OAuthRefresher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl OAuthRefresher {
     pub fn new() -> Self {
         Self {
